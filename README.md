@@ -1,5 +1,7 @@
 # ChessEngine
 
+# THIS IS NOT UP TO DATE
+
 This is my first project in c++ and my first big coding project in general. I'm pretty satisfied with the playing strength it achieved and that's why I decided to stop making improvements and optimizations (for now). If you want to play against my engine, go to the release page, I've provided instructions there.
 
 ## Brief description
