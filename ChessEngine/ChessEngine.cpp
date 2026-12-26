@@ -8,34 +8,44 @@
 #include <iomanip>
 #include <cassert>
 #include <random>
-
-
+#include <bit>
+#include <format>
+#include <chrono>
+#include <algorithm>
 
 // Define bitboard
 typedef unsigned long long  U64;
 // Define Move
 typedef uint16_t Move;
 
-struct SearchResult {
+struct SearchResult
+{
 	Move move;
 	int score;
 };
 
 // get/set/pop macros
-#define get_bit(bitboard, square) ((bitboard >> square) & 1ULL)
-#define set_bit(bitboard, square) (bitboard |= (1ULL << square))
-#define pop_bit(bitboard, square) (get_bit(bitboard, square) ? bitboard ^= (1ULL << square) : 0) // turns bit from 1 to 0, only if it's 1
+#define get_bit(bitboard, square) (((bitboard) >> (square)) & 1ULL)
+#define set_bit(bitboard, square) ((bitboard) |= (1ULL << (square)))
+#define pop_bit(bitboard, square) (get_bit(bitboard, square) ? (bitboard) ^= (1ULL << (square)) : 0) // turns bit from 1 to 0, only if it's 1
 
 constexpr auto MAX_MOVES = 256;
 constexpr auto oneRank = 8;
 
-const auto minScore = -999999;
-const auto maxScore = 999999;
-const auto checkmateScore = -10000;
-const auto depth = 6; // CURRENT DEPTH
-const auto MAX_DEPTH = 64;
+constexpr auto minScore = -999999;
+constexpr auto maxScore = 999999;
+constexpr auto checkmateScore = -10000;
+constexpr auto depth = 7; // CURRENT DEPTH
+constexpr auto testDepth = 6;
+constexpr auto MAX_DEPTH = 64;
 
 int plyCounter = 0;
+
+bool stopSearch = false;
+long long nodes = 0;
+constexpr long long checkInterval = 4096 - 1; // needs to be 1 less than a power of 2 for the bits to all be 1s 
+std::chrono::steady_clock::time_point deadline;
+constexpr int estimatedMovesRemaining = 20;
 
 // Enumerate sides / colors
 enum Color { white, black };
@@ -55,7 +65,8 @@ void unmakeMove(Move m, Color c, int ply);
 
 SearchResult negaMax(Color c, int alpha, int beta, int depthLeft, int ply);
 
-enum EFlag {
+enum EFlag
+{
 	quiet_move,
 	double_pawn_push,
 	king_side_castle,
@@ -79,7 +90,8 @@ bool blackKingSideCastlingRights{ true };
 bool blackQueenSideCastlingRights{ true };
 
 // Enumerate board squares
-enum EnumSquare {
+enum EnumSquare
+{
 	a8, b8, c8, d8, e8, f8, g8, h8,
 	a7, b7, c7, d7, e7, f7, g7, h7,
 	a6, b6, c6, d6, e6, f6, g6, h6,
@@ -124,90 +136,9 @@ std::string squareToString(int square)
 	return std::string(1, file) + std::string(1, rank);
 }
 
-// Enumerate piece type
-enum EPieceType {
-	ept_pnil = 0, // empty
-	ept_wpawn = 1,
-	ept_bpawn = 2,
-	ept_knight = 3,
-	ept_bishop = 4,
-	ept_rook = 5,
-	ept_queen = 6,
-	ept_king = 7,
-};
-
-// Enumerate piece code
-enum EPieceCode {
-	epc_empty = ept_pnil,
-	epc_wpawn = ept_wpawn,
-	epc_woff = ept_bpawn, // may be used as off the board blocker in mailbox
-	epc_wknight = ept_knight,
-	epc_wbishop = ept_bishop,
-	epc_wrook = ept_rook,
-	epc_wqueen = ept_queen,
-	epc_wking = ept_king,
-
-	epc_blacky = 8, // color code, may used as off the board blocker in mailbox
-	epc_boff = ept_wpawn + epc_blacky, // may be used as off the board blocker in mailbox
-	epc_bpawn = ept_bpawn + epc_blacky,
-	epc_bknight = ept_knight + epc_blacky,
-	epc_bbishop = ept_bishop + epc_blacky,
-	epc_brook = ept_rook + epc_blacky,
-	epc_bqueen = ept_queen + epc_blacky,
-	epc_bking = ept_king + epc_blacky,
-};
-
-std::string pieceToUnicode(int piece)
-{ // Best solution
-	switch (piece)
-	{
-	case epc_wpawn:   return "♙";
-	case epc_wrook:   return "♖";
-	case epc_wknight: return "♘";
-	case epc_wbishop: return "♗";
-	case epc_wqueen:  return "♕";
-	case epc_wking:   return "♔";
-
-	case epc_bpawn:   return "♟";
-	case epc_brook:   return "♜";
-	case epc_bknight: return "♞";
-	case epc_bbishop: return "♝";
-	case epc_bqueen:  return "♛";
-	case epc_bking:   return "♚";
-
-	case epc_empty:   return ".";
-	}
-	return "?"; // fallback
-}
-
-char pieceToChar(int piece)
-{ // Temporary
-	switch (piece)
-	{
-	case epc_wpawn:   return 'P';
-	case epc_wrook:   return 'R';
-	case epc_wknight: return 'N';
-	case epc_wbishop: return 'B';
-	case epc_wqueen:  return 'Q';
-	case epc_wking:   return 'K';
-	case epc_bpawn:   return 'p';
-	case epc_brook:   return 'r';
-	case epc_bknight: return 'n';
-	case epc_bbishop: return 'b';
-	case epc_bqueen:  return 'q';
-	case epc_bking:   return 'k';
-	default:          return '.';
-	}
-}
-
-
-// Create Board Array / Main Board of type EPieceCode
-EPieceCode mainBoard[64];
-
-// Create the 12 bitboards for every piece
-std::array<U64, 12> bitboardPieces;
-
-enum Bitboard_index {
+enum Bitboard_index
+{
+	bb_empty = -1,
 	bb_wpawn = 0,
 	bb_bpawn,
 	bb_wknight,
@@ -222,32 +153,64 @@ enum Bitboard_index {
 	bb_bking
 };
 
+//std::string pieceToUnicode(int piece)
+//{ // Best solution
+//	switch (piece)
+//	{
+//	case bb_wpawn:   return "♙";
+//	case bb_wrook:   return "♖";
+//	case bb_wknight: return "♘";
+//	case bb_wbishop: return "♗";
+//	case bb_wqueen:  return "♕";
+//	case bb_wking:   return "♔";
+//
+//	case bb_bpawn:   return "♟";
+//	case bb_brook:   return "♜";
+//	case bb_bknight: return "♞";
+//	case bb_bbishop: return "♝";
+//	case bb_bqueen:  return "♛";
+//	case bb_bking:   return "♚";
+//
+//	case bb_empty:   return ".";
+//	}
+//	return "?"; // fallback
+//}
+
+char pieceToChar(int piece)
+{ // Temporary
+	switch (piece)
+	{
+	case bb_wpawn:   return 'P';
+	case bb_wrook:   return 'R';
+	case bb_wknight: return 'N';
+	case bb_wbishop: return 'B';
+	case bb_wqueen:  return 'Q';
+	case bb_wking:   return 'K';
+	case bb_bpawn:   return 'p';
+	case bb_brook:   return 'r';
+	case bb_bknight: return 'n';
+	case bb_bbishop: return 'b';
+	case bb_bqueen:  return 'q';
+	case bb_bking:   return 'k';
+	default:          return '.';
+	}
+}
+
+
+// Create Board Array / Main Board, holds Bitboard_index values
+int mainBoard[64];
+
+// Create the 12 bitboards for every piece
+std::array<U64, 12> bitboardPieces;
+
+// Attack tables
+std::array<U64, 64> knightAttackTable;
+std::array<U64, 64> whitePawnAttackTable;
+std::array<U64, 64> blackPawnAttackTable;
+std::array<U64, 64> kingAttackTable;
+
 std::array<int, MAX_DEPTH> whichWhitePieceIndexWasThere;
 std::array<int, MAX_DEPTH> whichBlackPieceIndexWasThere;
-
-EPieceCode convertPieceIndexToEPC(Color c, int num)
-{
-	if (c == white)
-	{
-		if (num == 0) return epc_wpawn;
-		if (num == 2) return epc_wknight;
-		if (num == 4) return epc_wbishop;
-		if (num == 6) return epc_wrook;
-		if (num == 8) return epc_wqueen;
-		if (num == 10) return epc_wking;
-	}
-	else if (c == black)
-	{
-		if (num == 1) return epc_bpawn;
-		if (num == 3) return epc_bknight;
-		if (num == 5) return epc_bbishop;
-		if (num == 7) return epc_brook;
-		if (num == 9) return epc_bqueen;
-		if (num == 11) return epc_bking;
-	}
-
-	return epc_empty;
-}
 
 // Occupancy bitboards (white, black and all pieces)
 U64 whitePiecesOccupancy;
@@ -259,14 +222,65 @@ std::array<int, 12> pieceValue = { 100, -100, 300, -300, 300, -300, 500, -500, 9
 
 int getPieceIndex(int sq)
 {
-	for (int i = bb_wpawn; i <= bb_bking; i++)
-	{
-		if (get_bit(bitboardPieces[i], sq) == 1) return i;
-	}
-
-	return -1;
+	return mainBoard[sq];
 }
 
+void initializeAttackTables()
+{
+	for (int square = a8; square <= h1; square++)
+	{
+		int knightOffsets[8] = { -17, -15, -10, -6, 6, 10, 15, 17 };
+		for (int offset : knightOffsets)
+		{
+			if (square + offset < 0 || square + offset > 63) continue;
+
+			int fromFile = square % 8;
+			int toFile = (square + offset) % 8;
+			int fileDiff = abs(toFile - fromFile);
+
+			int fromRank = square / 8;
+			int toRank = (square + offset) / 8;
+			int rankDiff = abs(toRank - fromRank);
+
+			if (!((fileDiff == 1 && rankDiff == 2) || (fileDiff == 2 && rankDiff == 1))) continue;
+
+			set_bit(knightAttackTable[square], square + offset);
+		}
+
+		int kingOffsets[8] = { -9, -8, -7, -1, 1, 7, 8, 9 };
+		for (int offset : kingOffsets)
+		{
+			if (square + offset < 0 || square + offset > 63) continue;
+
+			// Prevent wrap around
+			if (abs(getFile(square + offset) - getFile(square)) > 1) continue;
+			if (abs(getRank(square + offset) - getRank(square)) > 1) continue;
+
+			set_bit(kingAttackTable[square], square + offset);
+		}
+
+		// Pawn captures only (no pushes)
+		int whitePawnOffsets[2] = { -oneRank - 1, -oneRank + 1 };
+		for (int offset : whitePawnOffsets)
+		{
+			if (square + offset < 0 || square + offset > 63) continue;
+			if (abs(getFile(square + offset) - getFile(square)) != 1) continue;
+			if (abs(getRank(square + offset) - getRank(square)) != 1) continue;
+
+			set_bit(whitePawnAttackTable[square], square + offset);
+		}
+
+		int blackPawnOffsets[2] = { oneRank - 1, oneRank + 1 };
+		for (int offset : blackPawnOffsets)
+		{
+			if (square + offset < 0 || square + offset > 63) continue;
+			if (abs(getFile(square + offset) - getFile(square)) != 1) continue;
+			if (abs(getRank(square + offset) - getRank(square)) != 1) continue;
+
+			set_bit(blackPawnAttackTable[square], square + offset);
+		}
+	}
+}
 
 // Initialization of the piece bitboards
 void initializeAllBoards()
@@ -281,72 +295,71 @@ void initializeAllBoards()
 
 	for (int square = a8; square <= h1; square++)
 	{
-
 		if (square == a8 || square == h8)
 		{
 			set_bit(bitboardPieces[bb_brook], square);
-			mainBoard[square] = epc_brook;
+			mainBoard[square] = bb_brook;
 		}
 		else if (square == b8 || square == g8)
 		{
 			set_bit(bitboardPieces[bb_bknight], square);
-			mainBoard[square] = epc_bknight;
+			mainBoard[square] = bb_bknight;
 		}
 		else if (square == c8 || square == f8)
 		{
 			set_bit(bitboardPieces[bb_bbishop], square);
-			mainBoard[square] = epc_bbishop;
+			mainBoard[square] = bb_bbishop;
 		}
 		else if (square == d8)
 		{
 			set_bit(bitboardPieces[bb_bqueen], square);
-			mainBoard[square] = epc_bqueen;
+			mainBoard[square] = bb_bqueen;
 		}
 		else if (square == e8)
 		{
 			set_bit(bitboardPieces[bb_bking], square);
-			mainBoard[square] = epc_bking;
+			mainBoard[square] = bb_bking;
 		}
 		else if (square == a7 || square == b7 || square == c7 || square == d7 || square == e7
 			|| square == f7 || square == g7 || square == h7)
 		{
 			set_bit(bitboardPieces[bb_bpawn], square);
-			mainBoard[square] = epc_bpawn;
+			mainBoard[square] = bb_bpawn;
 		}
 		else if (square == a1 || square == h1)
 		{
 			set_bit(bitboardPieces[bb_wrook], square);
-			mainBoard[square] = epc_wrook;
+			mainBoard[square] = bb_wrook;
 		}
 		else if (square == b1 || square == g1)
 		{
 			set_bit(bitboardPieces[bb_wknight], square);
-			mainBoard[square] = epc_wknight;
+			mainBoard[square] = bb_wknight;
 		}
 		else if (square == c1 || square == f1)
 		{
 			set_bit(bitboardPieces[bb_wbishop], square);
-			mainBoard[square] = epc_wbishop;
+			mainBoard[square] = bb_wbishop;
 		}
 		else if (square == d1)
 		{
 			set_bit(bitboardPieces[bb_wqueen], square);
-			mainBoard[square] = epc_wqueen;
+			mainBoard[square] = bb_wqueen;
 		}
 		else if (square == e1)
 		{
 			set_bit(bitboardPieces[bb_wking], square);
-			mainBoard[square] = epc_wking;
+			mainBoard[square] = bb_wking;
 		}
 		else if (square == a2 || square == b2 || square == c2 || square == d2 || square == e2
 			|| square == f2 || square == g2 || square == h2)
 		{
 			set_bit(bitboardPieces[bb_wpawn], square);
-			mainBoard[square] = epc_wpawn;
+			mainBoard[square] = bb_wpawn;
 		}
 		else
 		{
-			mainBoard[square] = epc_empty;
+			mainBoard[square] = bb_empty;
 		}
 	}
 
@@ -360,15 +373,18 @@ void initializeAllBoards()
 --------------------
 
 TRANSPOSITION TABLES
-		  
+
 --------------------
 */
 
 U64 zobristPieces[12][64]; // every piece piece and square combo
 U64 zobristSideToMove;
+U64 zobristCastling[4];
+U64 zobristEnPassant[8];
 U64 positionKey; // current position hash, updated on make/unmake move
 
-struct TTEntry {
+struct TTEntry
+{
 	U64 key; // position hash 
 	int score; // evaluation score
 	int depth; // depth reached
@@ -379,7 +395,8 @@ struct TTEntry {
 constexpr int TT_SIZE = 1048576; // 2^20
 std::vector<TTEntry> transpositionTable(TT_SIZE);
 
-enum TTFlag {
+enum TTFlag
+{
 	TT_EXACT,
 	TT_ALPHA,
 	TT_BETA
@@ -399,6 +416,18 @@ void initializeZobrist()
 	}
 
 	zobristSideToMove = rng();
+	for (U64& key : zobristCastling) key = rng();
+	for (U64& key : zobristEnPassant) key = rng();
+}
+
+U64 castlingKey()
+{
+	U64 key = 0ULL;
+	if (whiteKingSideCastlingRights) key ^= zobristCastling[0];
+	if (whiteQueenSideCastlingRights) key ^= zobristCastling[1];
+	if (blackKingSideCastlingRights) key ^= zobristCastling[2];
+	if (blackQueenSideCastlingRights) key ^= zobristCastling[3];
+	return key;
 }
 
 U64 computePositionKey()
@@ -422,34 +451,23 @@ U64 computePositionKey()
 		key ^= zobristSideToMove;
 	}
 
+	key ^= castlingKey();
 	return key;
 }
 
 bool isSquareAttacked(int square, Color byColor)
 {
 	// Pawn attacks
-	int pawnDir = (byColor == white) ? oneRank : -oneRank;
-	if (square + pawnDir + 1 >= 0 && square + pawnDir + 1 < 64 && getFile(square) < 8 && get_bit(bitboardPieces[(byColor == white) ? bb_wpawn : bb_bpawn], square + pawnDir + 1)) return true;
-	if (square + pawnDir - 1 >= 0 && square + pawnDir - 1 < 64 && getFile(square) > 1 && get_bit(bitboardPieces[(byColor == white) ? bb_wpawn : bb_bpawn], square + pawnDir - 1)) return true;
+	U64 pawnAttacks = (byColor == white)
+		? blackPawnAttackTable[square] & bitboardPieces[bb_wpawn]
+		: whitePawnAttackTable[square] & bitboardPieces[bb_bpawn];
+	if (pawnAttacks) return true;
 
 	// Knight attacks
-	int knightOffsets[8] = { -17, -15, -10, -6, 6, 10, 15, 17 };
-	for (int offset : knightOffsets)
-	{
-		if (square + offset < 0 || square + offset > 63) continue;
+	if (knightAttackTable[square] & bitboardPieces[(byColor == white) ? bb_wknight : bb_bknight]) return true;
 
-		int fromFile = square % 8;
-		int toFile = (square + offset) % 8;
-		int fileDiff = abs(toFile - fromFile);
-
-		int fromRank = square / 8;
-		int toRank = (square + offset) / 8;
-		int rankDiff = abs(toRank - fromRank);
-
-		if (!((fileDiff == 1 && rankDiff == 2) || (fileDiff == 2 && rankDiff == 1))) continue;
-
-		if (get_bit(bitboardPieces[(byColor == white) ? bb_wknight : bb_bknight], square + offset)) return true;
-	}
+	// King attacks (for checking if kings are adjacent)
+	if (kingAttackTable[square] & bitboardPieces[(byColor == white) ? bb_wking : bb_bking]) return true;
 
 	// Bishop/Queen
 	for (int i = 0; i <= 3; i++)
@@ -505,39 +523,14 @@ bool isSquareAttacked(int square, Color byColor)
 		}
 	}
 
-	// King attacks (for checking if kings are adjacent)
-	int kingOffsets[8] = { -9, -8, -7, -1, 1, 7, 8, 9 };
-	for (int offset : kingOffsets)
-	{
-		if (square + offset < 0 || square + offset > 63) continue;
-		if (abs(getFile(square) - getFile(square + offset)) > 1) continue;
-		if (abs(getRank(square) - getRank(square + offset)) > 1) continue;
-
-		if (get_bit(bitboardPieces[(byColor == white) ? bb_wking : bb_bking], square + offset))
-			return true;
-	}
-
 	return false;
-}
-
-int findKing(Color c)
-{
-	int kingIndex = (c == white) ? bb_wking : bb_bking;
-
-	for (int square = 0; square < 64; square++)
-	{
-		if (get_bit(bitboardPieces[kingIndex], square))
-		{
-			return square;
-		}
-	}
-	return -1;
 }
 
 bool isKingInCheck(Color c)
 {
-	int kingSquare = findKing(c);
-	if (kingSquare == -1) return false;
+	U64 king = bitboardPieces[(c == white) ? bb_wking : bb_bking];
+	assert(king != 0 && "King not found");
+	int kingSquare = std::countr_zero(king);
 	return isSquareAttacked(kingSquare, (c == white) ? black : white);
 }
 
@@ -556,10 +549,10 @@ int pawnSquareTable[64] = {
 // Bonus for knights in center
 int knightSquareTable[64] = {
    -50,-30,-30,-30,-30,-30,-30,-50,
-   -40,-20,  0,  0,  0,  0,-20,-40,
-   -40,  0, 10, 15, 15, 10,  0,-40,
+   -40,-20,  0,  5,  5,  0,-20,-40,
+   -40,  5, 10, 15, 15, 10,  5,-40,
    -30,  5, 15, 20, 20, 15,  5,-30,
-   -30,  0, 15, 20, 20, 15,  0,-30,
+   -30,  5, 15, 20, 20, 15,  5,-30,
    -40,  5, 10, 15, 15, 10,  5,-40,
    -40,-20,  0,  5,  5,  0,-20,-40,
    -50,-30,-30,-30,-30,-30,-30,-50
@@ -571,10 +564,10 @@ int kingSquareTable[64] = {
 	-60,-60,-60,-60,-60,-60,-60,-60,
 	-40,-40,-40,-40,-40,-40,-40,-40,
 	-20,-20,-20,-20,-20,-20,-20,-20,
-	  0,  0,  0,  0,  0,  0,  0,  0,
-	 20, 20, 20, 20, 20, 20, 20, 20,
-	 40, 40, 40, 40, 40, 40, 40, 40,
-	 60, 100, 40, 20, 20, 40, 100, 60
+	-20,-20,-20,-20,-20,-20,-20,-20,
+	-20,-20,-20,-20,-20,-20,-20,-20,
+	 10, 10,-10,-20,-20,-10, 10, 10,
+	 40, 55, 40, 20, 20, 40, 55, 40
 };
 
 
@@ -584,11 +577,17 @@ int pieceEvaluation()
 	// Adds when white benefits/black loses, subtracts when white loses/black benefits
 	int evaluation{ 0 };
 
-	int heavyPieces{ 0 };
+	U64 heavyPiecesBitboard = allPiecesOccupancy & ~(bitboardPieces[bb_wpawn] | bitboardPieces[bb_bpawn]
+		| bitboardPieces[bb_wking] | bitboardPieces[bb_bking]);
 
+	int heavyPieces = std::popcount(heavyPiecesBitboard);
 
-	for (int square = a8; square <= h1; square++)
+	U64 pieces = allPiecesOccupancy;
+	while (pieces)
 	{
+		int square = std::countr_zero(pieces);
+		pieces &= pieces - 1;
+
 		// From positioning & piece value
 
 		// White pawn
@@ -610,16 +609,14 @@ int pieceEvaluation()
 		// White knight
 		else if (get_bit(bitboardPieces[bb_wknight], square) == 1)
 		{
-			heavyPieces += 1;
 			evaluation += pieceValue[bb_wknight];
 			evaluation += knightSquareTable[square];
 		}
 		// Black knight
 		else if (get_bit(bitboardPieces[bb_bknight], square) == 1)
 		{
-			heavyPieces += 1;
 			evaluation += pieceValue[bb_bknight];
-			evaluation -= knightSquareTable[square];
+			evaluation -= knightSquareTable[h1 - square];
 		}
 		// White bishop/queen
 		else if (get_bit(bitboardPieces[bb_wbishop], square) == 1 || get_bit(bitboardPieces[bb_wqueen], square) == 1)
@@ -627,12 +624,10 @@ int pieceEvaluation()
 			if (get_bit(bitboardPieces[bb_wbishop], square) == 1)
 			{
 				evaluation += pieceValue[bb_wbishop];
-				heavyPieces += 1;
 			}
 			if (get_bit(bitboardPieces[bb_wqueen], square) == 1)
 			{
 				evaluation += pieceValue[bb_wqueen];
-				heavyPieces += 1;
 			}
 
 			std::array<int, 4> bishopOffsets = { 7, 9, -7 , -9 };
@@ -652,12 +647,8 @@ int pieceEvaluation()
 				int toRank = getRank(squareToMove);
 				if (abs(toRank - fromRank) != 1) continue;
 
-				if (get_bit(whitePiecesOccupancy, squareToMove) == 0) evaluation += 20;
-				else if (get_bit(blackPiecesOccupancy, squareToMove) == 1)
-				{
-					evaluation += 5;
-					continue;
-				}
+				if (get_bit(blackPiecesOccupancy, squareToMove) == 1) evaluation += 5; // Can capture
+				else if (get_bit(whitePiecesOccupancy, squareToMove) == 0) evaluation += 20; // Empty
 			}
 		}
 		// Black bishop/queen
@@ -666,12 +657,10 @@ int pieceEvaluation()
 			if (get_bit(bitboardPieces[bb_bbishop], square) == 1)
 			{
 				evaluation += pieceValue[bb_bbishop];
-				heavyPieces += 1;
 			}
 			if (get_bit(bitboardPieces[bb_bqueen], square) == 1)
 			{
 				evaluation += pieceValue[bb_bqueen];
-				heavyPieces += 1;
 			}
 
 			std::array<int, 4> bishopOffsets = { 7, 9, -7 , -9 };
@@ -690,12 +679,8 @@ int pieceEvaluation()
 				int toRank = getRank(squareToMove);
 				if (abs(toRank - fromRank) != 1) continue;
 
-				if (get_bit(blackPiecesOccupancy, squareToMove) == 0) evaluation -= 20;
-				else if (get_bit(whitePiecesOccupancy, squareToMove) == 1)
-				{
-					evaluation -= 5;
-					continue;
-				}
+				if (get_bit(whitePiecesOccupancy, squareToMove) == 1) evaluation -= 5; // Can capture
+				else if (get_bit(blackPiecesOccupancy, squareToMove) == 0) evaluation -= 20; // Empty
 			}
 		}
 		// White rook/queen
@@ -704,7 +689,6 @@ int pieceEvaluation()
 			if (get_bit(bitboardPieces[bb_wrook], square) == 1)
 			{
 				evaluation += pieceValue[bb_wrook];
-				heavyPieces += 1;
 			}
 			if (get_bit(bitboardPieces[bb_wqueen], square) == 1) evaluation += pieceValue[bb_wqueen];
 
@@ -737,12 +721,8 @@ int pieceEvaluation()
 
 				if (squareToCheck > 63 || squareToCheck < 0) continue;
 
-				if (get_bit(whitePiecesOccupancy, squareToCheck) == 0) evaluation += 20;
-				else if (get_bit(blackPiecesOccupancy, squareToCheck) == 1)
-				{
-					evaluation += 5;
-					continue;
-				}
+				if (get_bit(blackPiecesOccupancy, squareToCheck) == 1) evaluation += 5; // Can capture
+				else if (get_bit(whitePiecesOccupancy, squareToCheck) == 0) evaluation += 20; // Empty
 			}
 		}
 		// Black rook/queen
@@ -751,21 +731,21 @@ int pieceEvaluation()
 			if (get_bit(bitboardPieces[bb_brook], square) == 1)
 			{
 				evaluation += pieceValue[bb_brook];
-				heavyPieces += 1;
 			}
 			if (get_bit(bitboardPieces[bb_bqueen], square) == 1) evaluation += pieceValue[bb_bqueen];
 
 			if (square == a8)
 			{
-				if (get_bit(whitePiecesOccupancy, b8) == 1) evaluation += 5;
-				if (get_bit(whitePiecesOccupancy, a7) == 1) evaluation += 5;
+				if (get_bit(blackPiecesOccupancy, b8) == 1) evaluation += 5;
+				if (get_bit(blackPiecesOccupancy, a7) == 1) evaluation += 5;
 			}
 			else if (square == h8)
 			{
-				if (get_bit(whitePiecesOccupancy, g8) == 1) evaluation += 5;
-				if (get_bit(whitePiecesOccupancy, h7) == 1) evaluation += 5;
+				if (get_bit(blackPiecesOccupancy, g8) == 1) evaluation += 5;
+				if (get_bit(blackPiecesOccupancy, h7) == 1) evaluation += 5;
 			}
 
+			// mobility bonus
 			for (int i = 0; i <= 3; i++)
 			{
 				int squareToCheck = 0;
@@ -784,29 +764,36 @@ int pieceEvaluation()
 
 				if (squareToCheck > 63 || squareToCheck < 0) continue;
 
-				if (get_bit(blackPiecesOccupancy, squareToCheck) == 0) evaluation -= 20;
-				else if (get_bit(whitePiecesOccupancy, squareToCheck) == 1)
-				{
-					evaluation -= 5;
-					continue;
-				}
+				if (get_bit(whitePiecesOccupancy, squareToCheck) == 1) evaluation -= 5; // can capture
+				else if (get_bit(blackPiecesOccupancy, squareToCheck) == 0) evaluation -= 20; // empty
 			}
 		}
+
 		// White king
 		else if (get_bit(bitboardPieces[bb_wking], square) == 1)
 		{
 			if (heavyPieces > 4) evaluation += kingSquareTable[square];
-			if (get_bit(bitboardPieces[bb_wpawn], square - oneRank) == 1) evaluation += 50;
-			if (get_bit(bitboardPieces[bb_wpawn], square - oneRank - 1) == 1) evaluation += 20;
-			if (get_bit(bitboardPieces[bb_wpawn], square - oneRank + 1) == 1) evaluation += 20;
+			if (getRank(square) == 1)
+			{
+				if (get_bit(bitboardPieces[bb_wpawn], square - oneRank) == 1) evaluation += 50;
+				if (getFile(square) != 1)
+					if (get_bit(bitboardPieces[bb_wpawn], square - oneRank - 1) == 1) evaluation += 20;
+				if (getFile(square) != 8)
+					if (get_bit(bitboardPieces[bb_wpawn], square - oneRank + 1) == 1) evaluation += 20;
+			}
 		}
 		// Black king
 		else if (get_bit(bitboardPieces[bb_bking], square) == 1)
 		{
 			if (heavyPieces > 4) evaluation -= kingSquareTable[63 - square]; // Flip
-			if (get_bit(bitboardPieces[bb_bpawn], square + oneRank) == 1) evaluation -= 50;
-			if (get_bit(bitboardPieces[bb_bpawn], square + oneRank - 1) == 1) evaluation -= 20;
-			if (get_bit(bitboardPieces[bb_bpawn], square + oneRank + 1) == 1) evaluation -= 20;
+			if (getRank(square) == 8)
+			{
+				if (get_bit(bitboardPieces[bb_bpawn], square + oneRank) == 1) evaluation -= 50;
+				if (getFile(square) != 1)
+					if (get_bit(bitboardPieces[bb_bpawn], square + oneRank - 1) == 1) evaluation -= 20;
+				if (getFile(square) != 8)
+					if (get_bit(bitboardPieces[bb_bpawn], square + oneRank + 1) == 1) evaluation -= 20;
+			}
 		}
 	}
 
@@ -827,13 +814,6 @@ int pieceEvaluation()
 		if (get_bit(bitboardPieces[bb_bbishop], c8) == 1) evaluation += 25;
 		if (get_bit(bitboardPieces[bb_bbishop], f8) == 1) evaluation += 25;
 	}
-
-	// Castling
-	if (get_bit(bitboardPieces[bb_wking], g1)) evaluation += 60;
-	else if (get_bit(bitboardPieces[bb_wking], c1)) evaluation += 40;
-
-	if (get_bit(bitboardPieces[bb_bking], g8)) evaluation -= 60;
-	else if (get_bit(bitboardPieces[bb_bking], c8)) evaluation -= 40;
 
 	return evaluation;
 }
@@ -938,10 +918,14 @@ void getPseudoLegalMoves(Color c, std::array<Move, MAX_MOVES>& moveStack, int& m
 	bool queenSideCastlingRights = (c == white) ? whiteQueenSideCastlingRights : blackQueenSideCastlingRights;
 
 	// Iterate through every square
-	for (int square = a8; square <= h1; square++)
+	U64 myPieces = currOccupancy;
+	while (myPieces)
 	{
+		int square = std::countr_zero(myPieces);
+		myPieces &= myPieces - 1;
+
 		// Pawn Moves
-		if (c == white && moveCount < 256 && moveCount >= 0)
+		if (c == white)
 		{
 			// White pawn moves
 			if (get_bit(bitboardPieces[bb_wpawn], square) == 1)
@@ -1103,7 +1087,7 @@ void getPseudoLegalMoves(Color c, std::array<Move, MAX_MOVES>& moveStack, int& m
 				}
 			}
 		}
-		else if (c == black && moveCount < 256 && moveCount >= 0)
+		else if (c == black)
 		{
 			// Black pawn moves
 			if (get_bit(bitboardPieces[bb_bpawn], square) == 1)
@@ -1266,42 +1250,14 @@ void getPseudoLegalMoves(Color c, std::array<Move, MAX_MOVES>& moveStack, int& m
 
 		if (get_bit(currBitboard, square) == 1)
 		{
-			int knightOffsets[8] = { -17, -15, -10, -6, 6, 10, 15, 17 };
+			U64 targets = knightAttackTable[square] & ~currOccupancy;
 
-			for (int offset : knightOffsets)
+			while (targets)
 			{
-				if (square + offset > 63 || square + offset < 0) continue;
-
-				int fromFile = square % 8;
-				int toFile = (square + offset) % 8;
-				int fileDiff = abs(toFile - fromFile);
-
-				int fromRank = square / 8;
-				int toRank = (square + offset) / 8;
-				int rankDiff = abs(toRank - fromRank);
-
-				if (!((fileDiff == 1 && rankDiff == 2) || (fileDiff == 2 && rankDiff == 1))) continue;
-				if (abs((square + offset) - square) > 17) continue;
-
-				if (get_bit(allPiecesOccupancy, square + offset) == 0)
-				{
-					// Quiet move
-					if (moveCount < MAX_MOVES)
-					{
-						moveStack[moveCount] = encodeMove(square, square + offset, quiet_move);
-						moveCount++;
-					}
-				}
-				else if (get_bit(oppOccupancy, square + offset) == 1)
-				{
-					// Capture
-					if (moveCount < MAX_MOVES)
-					{
-						moveStack[moveCount] = encodeMove(square, square + offset, capture);
-						moveCount++;
-					}
-				}
-
+				int to = std::countr_zero(targets);
+				targets &= targets - 1;
+				int flag = get_bit(oppOccupancy, to) ? capture : quiet_move;
+				if (moveCount < MAX_MOVES) moveStack[moveCount++] = encodeMove(square, to, flag);
 			}
 		}
 
@@ -1575,13 +1531,24 @@ void getPseudoLegalMoves(Color c, std::array<Move, MAX_MOVES>& moveStack, int& m
 }
 
 std::array<bool, MAX_DEPTH> savedWKS, savedWQS, savedBKS, savedBQS;
+std::array<U64, MAX_DEPTH> savedKey;
+std::vector<U64> keyHistory;
 
 void makeMove(Move m, Color c, int ply)
 {
+	savedKey[ply] = positionKey;
+	keyHistory.push_back(positionKey);
 	savedWKS[ply] = whiteKingSideCastlingRights;
 	savedWQS[ply] = whiteQueenSideCastlingRights;
 	savedBKS[ply] = blackKingSideCastlingRights;
 	savedBQS[ply] = blackQueenSideCastlingRights;
+
+	positionKey ^= castlingKey();
+	std::vector<Move>& oppMoveLog = (c == white) ? blackMoveLog : whiteMoveLog;
+	if (!oppMoveLog.empty() && getFlag(oppMoveLog.back()) == double_pawn_push)
+	{
+		positionKey ^= zobristEnPassant[getTo(oppMoveLog.back()) % 8];
+	}
 
 	int from = getFrom(m);
 	int to = getTo(m);
@@ -1612,12 +1579,12 @@ void makeMove(Move m, Color c, int ply)
 		pop_bit(bitboardPieces[currPieceIndex], from);
 		pop_bit(currOccupancy, from);
 		pop_bit(allPiecesOccupancy, from);
-		mainBoard[from] = epc_empty;
+		mainBoard[from] = bb_empty;
 
 		set_bit(bitboardPieces[currPieceIndex], to);
 		set_bit(currOccupancy, to);
 		set_bit(allPiecesOccupancy, to);
-		mainBoard[to] = convertPieceIndexToEPC(c, currPieceIndex);
+		mainBoard[to] = currPieceIndex;
 
 		positionKey ^= zobristPieces[currPieceIndex][from];
 		positionKey ^= zobristPieces[currPieceIndex][to];
@@ -1630,7 +1597,7 @@ void makeMove(Move m, Color c, int ply)
 		pop_bit(bitboardPieces[currPieceIndex], from);
 		pop_bit(currOccupancy, from);
 		pop_bit(allPiecesOccupancy, from);
-		mainBoard[from] = epc_empty;
+		mainBoard[from] = bb_empty;
 
 		pop_bit(bitboardPieces[getPieceIndex(to)], to);
 		pop_bit(oppOccupancy, to);
@@ -1638,10 +1605,10 @@ void makeMove(Move m, Color c, int ply)
 		set_bit(bitboardPieces[currPieceIndex], to);
 		set_bit(currOccupancy, to);
 		set_bit(allPiecesOccupancy, to);
-		mainBoard[to] = convertPieceIndexToEPC(c, currPieceIndex);
+		mainBoard[to] = currPieceIndex;
 
 		positionKey ^= zobristPieces[currPieceIndex][from];
-		positionKey ^= zobristPieces[getPieceIndex(to)][to];
+		positionKey ^= zobristPieces[whichOppPieceIndex][to];
 		positionKey ^= zobristPieces[currPieceIndex][to];
 	}
 
@@ -1669,12 +1636,12 @@ void makeMove(Move m, Color c, int ply)
 		pop_bit(bitboardPieces[pawnbbIndex], from);
 		pop_bit(currOccupancy, from);
 		pop_bit(allPiecesOccupancy, from);
-		mainBoard[from] = epc_empty;
+		mainBoard[from] = bb_empty;
 
 		set_bit(bitboardPieces[promoIndex], to);
 		set_bit(currOccupancy, to);
 		set_bit(allPiecesOccupancy, to);
-		mainBoard[to] = convertPieceIndexToEPC(c, promoIndex);
+		mainBoard[to] = promoIndex;
 
 		positionKey ^= zobristPieces[pawnbbIndex][from];
 		positionKey ^= zobristPieces[promoIndex][to];
@@ -1704,7 +1671,7 @@ void makeMove(Move m, Color c, int ply)
 		pop_bit(bitboardPieces[pawnbbIndex], from);
 		pop_bit(currOccupancy, from);
 		pop_bit(allPiecesOccupancy, from);
-		mainBoard[from] = epc_empty;
+		mainBoard[from] = bb_empty;
 
 		pop_bit(bitboardPieces[getPieceIndex(to)], to);
 		pop_bit(oppOccupancy, to);
@@ -1712,10 +1679,10 @@ void makeMove(Move m, Color c, int ply)
 		set_bit(bitboardPieces[promoIndex], to);
 		set_bit(currOccupancy, to);
 		set_bit(allPiecesOccupancy, to);
-		mainBoard[to] = convertPieceIndexToEPC(c, promoIndex);
+		mainBoard[to] = promoIndex;
 
 		positionKey ^= zobristPieces[pawnbbIndex][from];
-		positionKey ^= zobristPieces[getPieceIndex(to)][to];
+		positionKey ^= zobristPieces[whichOppPieceIndex][to];
 		positionKey ^= zobristPieces[promoIndex][to];
 	}
 
@@ -1727,17 +1694,17 @@ void makeMove(Move m, Color c, int ply)
 		pop_bit(bitboardPieces[pawnbbIndex], from);
 		pop_bit(currOccupancy, from);
 		pop_bit(allPiecesOccupancy, from);
-		mainBoard[from] = epc_empty;
+		mainBoard[from] = bb_empty;
 
 		pop_bit(bitboardPieces[(c == white) ? bb_bpawn : bb_wpawn], to + ((c == white) ? oneRank : -oneRank));
 		pop_bit(oppOccupancy, to + ((c == white) ? oneRank : -oneRank));
 		pop_bit(allPiecesOccupancy, to + ((c == white) ? oneRank : -oneRank));
-		mainBoard[to + ((c == white) ? oneRank : -oneRank)] = epc_empty;
+		mainBoard[to + ((c == white) ? oneRank : -oneRank)] = bb_empty;
 
 		set_bit(bitboardPieces[pawnbbIndex], to);
 		set_bit(currOccupancy, to);
 		set_bit(allPiecesOccupancy, to);
-		mainBoard[to] = convertPieceIndexToEPC(c, pawnbbIndex);
+		mainBoard[to] = pawnbbIndex;
 		//printMainboard();
 
 		positionKey ^= zobristPieces[pawnbbIndex][from];
@@ -1756,8 +1723,8 @@ void makeMove(Move m, Color c, int ply)
 		pop_bit(bitboardPieces[(c == white) ? bb_wrook : bb_brook], from + 3);
 		pop_bit(currOccupancy, from + 3);
 		pop_bit(allPiecesOccupancy, from + 3);
-		mainBoard[from] = epc_empty;
-		mainBoard[from + 3] = epc_empty;
+		mainBoard[from] = bb_empty;
+		mainBoard[from + 3] = bb_empty;
 
 		set_bit(bitboardPieces[kingIndex], to);
 		set_bit(currOccupancy, to);
@@ -1765,8 +1732,8 @@ void makeMove(Move m, Color c, int ply)
 		set_bit(bitboardPieces[(c == white) ? bb_wrook : bb_brook], to - 1);
 		set_bit(currOccupancy, to - 1);
 		set_bit(allPiecesOccupancy, to - 1);
-		mainBoard[to] = convertPieceIndexToEPC(c, kingIndex);
-		mainBoard[to - 1] = convertPieceIndexToEPC(c, (c == white) ? bb_wrook : bb_brook);
+		mainBoard[to] = kingIndex;
+		mainBoard[to - 1] = (c == white) ? bb_wrook : bb_brook;
 
 		positionKey ^= zobristPieces[kingIndex][from];
 		positionKey ^= zobristPieces[(c == white) ? bb_wrook : bb_brook][from + 3];
@@ -1786,8 +1753,8 @@ void makeMove(Move m, Color c, int ply)
 		pop_bit(bitboardPieces[(c == white) ? bb_wrook : bb_brook], from - 4);
 		pop_bit(currOccupancy, from - 4);
 		pop_bit(allPiecesOccupancy, from - 4);
-		mainBoard[from] = epc_empty;
-		mainBoard[from - 4] = epc_empty;
+		mainBoard[from] = bb_empty;
+		mainBoard[from - 4] = bb_empty;
 
 		set_bit(bitboardPieces[kingIndex], to);
 		set_bit(currOccupancy, to);
@@ -1795,8 +1762,8 @@ void makeMove(Move m, Color c, int ply)
 		set_bit(bitboardPieces[(c == white) ? bb_wrook : bb_brook], to + 1);
 		set_bit(currOccupancy, to + 1);
 		set_bit(allPiecesOccupancy, to + 1);
-		mainBoard[to] = convertPieceIndexToEPC(c, kingIndex);
-		mainBoard[to + 1] = convertPieceIndexToEPC(c, (c == white) ? bb_wrook : bb_brook);
+		mainBoard[to] = kingIndex;
+		mainBoard[to + 1] = (c == white) ? bb_wrook : bb_brook;
 
 		positionKey ^= zobristPieces[kingIndex][from];
 		positionKey ^= zobristPieces[(c == white) ? bb_wrook : bb_brook][from - 4];
@@ -1814,6 +1781,8 @@ void makeMove(Move m, Color c, int ply)
 	if (from == a8 || to == a8) blackQueenSideCastlingRights = false;
 	if (from == h8 || to == h8) blackKingSideCastlingRights = false;
 
+	positionKey ^= castlingKey();
+	if (flag == double_pawn_push) positionKey ^= zobristEnPassant[to % 8];
 	positionKey ^= zobristSideToMove;
 }
 
@@ -1843,12 +1812,12 @@ void unmakeMove(Move m, Color c, int ply)
 		pop_bit(bitboardPieces[currPieceIndex], from);
 		pop_bit(currOccupancy, from);
 		pop_bit(allPiecesOccupancy, from);
-		mainBoard[from] = epc_empty;
+		mainBoard[from] = bb_empty;
 
 		set_bit(bitboardPieces[currPieceIndex], to);
 		set_bit(currOccupancy, to);
 		set_bit(allPiecesOccupancy, to);
-		mainBoard[to] = convertPieceIndexToEPC(c, currPieceIndex);
+		mainBoard[to] = currPieceIndex;
 
 		positionKey ^= zobristPieces[currPieceIndex][from];
 		positionKey ^= zobristPieces[currPieceIndex][to];
@@ -1859,7 +1828,7 @@ void unmakeMove(Move m, Color c, int ply)
 	{
 		pop_bit(bitboardPieces[currPieceIndex], from);
 		pop_bit(currOccupancy, from);
-		mainBoard[from] = convertPieceIndexToEPC(cOpp, whichOppPieceIndex);
+		mainBoard[from] = whichOppPieceIndex;
 
 		set_bit(bitboardPieces[whichOppPieceIndex], from);
 		set_bit(oppOccupancy, from);
@@ -1867,7 +1836,7 @@ void unmakeMove(Move m, Color c, int ply)
 		set_bit(bitboardPieces[currPieceIndex], to);
 		set_bit(currOccupancy, to);
 		set_bit(allPiecesOccupancy, to);
-		mainBoard[to] = convertPieceIndexToEPC(c, currPieceIndex);
+		mainBoard[to] = currPieceIndex;
 
 		positionKey ^= zobristPieces[currPieceIndex][from];
 		positionKey ^= zobristPieces[whichOppPieceIndex][from];
@@ -1898,14 +1867,14 @@ void unmakeMove(Move m, Color c, int ply)
 		pop_bit(bitboardPieces[promoIndex], from);
 		pop_bit(currOccupancy, from);
 		pop_bit(allPiecesOccupancy, from);
-		mainBoard[from] = epc_empty;
+		mainBoard[from] = bb_empty;
 
 		set_bit(bitboardPieces[pawnbbIndex], to);
 		set_bit(currOccupancy, to);
 		set_bit(allPiecesOccupancy, to);
-		mainBoard[to] = convertPieceIndexToEPC(c, pawnbbIndex);
+		mainBoard[to] = pawnbbIndex;
 
-		positionKey ^= zobristPieces[pawnbbIndex][from];
+		positionKey ^= zobristPieces[promoIndex][from];
 		positionKey ^= zobristPieces[pawnbbIndex][to];
 	}
 
@@ -1932,7 +1901,7 @@ void unmakeMove(Move m, Color c, int ply)
 
 		pop_bit(bitboardPieces[promoIndex], from);
 		pop_bit(currOccupancy, from);
-		mainBoard[from] = convertPieceIndexToEPC(cOpp, whichOppPieceIndex);
+		mainBoard[from] = whichOppPieceIndex;
 
 		set_bit(bitboardPieces[whichOppPieceIndex], from);
 		set_bit(oppOccupancy, from);
@@ -1940,7 +1909,7 @@ void unmakeMove(Move m, Color c, int ply)
 		set_bit(bitboardPieces[pawnbbIndex], to);
 		set_bit(currOccupancy, to);
 		set_bit(allPiecesOccupancy, to);
-		mainBoard[to] = convertPieceIndexToEPC(c, pawnbbIndex);
+		mainBoard[to] = pawnbbIndex;
 
 		positionKey ^= zobristPieces[promoIndex][from];
 		positionKey ^= zobristPieces[whichOppPieceIndex][from];
@@ -1954,19 +1923,19 @@ void unmakeMove(Move m, Color c, int ply)
 		pop_bit(bitboardPieces[pawnbbIndex], from);
 		pop_bit(currOccupancy, from);
 		pop_bit(allPiecesOccupancy, from);
-		mainBoard[from] = epc_empty;
+		mainBoard[from] = bb_empty;
 
 		int capturedPawnSquare = getTo(m) + ((c == white) ? oneRank : -oneRank);
 
 		set_bit(bitboardPieces[(c == white) ? bb_bpawn : bb_wpawn], capturedPawnSquare);
 		set_bit(oppOccupancy, capturedPawnSquare);
 		set_bit(allPiecesOccupancy, capturedPawnSquare);
-		mainBoard[capturedPawnSquare] = convertPieceIndexToEPC(cOpp, (c == white) ? bb_bpawn : bb_wpawn);
+		mainBoard[capturedPawnSquare] = (c == white) ? bb_bpawn : bb_wpawn;
 
 		set_bit(bitboardPieces[pawnbbIndex], to);
 		set_bit(currOccupancy, to);
 		set_bit(allPiecesOccupancy, to);
-		mainBoard[to] = convertPieceIndexToEPC(c, pawnbbIndex);
+		mainBoard[to] = pawnbbIndex;
 		//printMainboard();
 
 		positionKey ^= zobristPieces[pawnbbIndex][from];
@@ -1985,8 +1954,8 @@ void unmakeMove(Move m, Color c, int ply)
 		pop_bit(bitboardPieces[(c == white) ? bb_wrook : bb_brook], from - 1);
 		pop_bit(currOccupancy, from - 1);
 		pop_bit(allPiecesOccupancy, from - 1);
-		mainBoard[from] = epc_empty;
-		mainBoard[from - 1] = epc_empty;
+		mainBoard[from] = bb_empty;
+		mainBoard[from - 1] = bb_empty;
 
 		set_bit(bitboardPieces[kingIndex], to);
 		set_bit(currOccupancy, to);
@@ -1994,8 +1963,8 @@ void unmakeMove(Move m, Color c, int ply)
 		set_bit(bitboardPieces[(c == white) ? bb_wrook : bb_brook], to + 3);
 		set_bit(currOccupancy, to + 3);
 		set_bit(allPiecesOccupancy, to + 3);
-		mainBoard[to] = convertPieceIndexToEPC(c, kingIndex);
-		mainBoard[to + 3] = convertPieceIndexToEPC(c, (c == white) ? bb_wrook : bb_brook);
+		mainBoard[to] = kingIndex;
+		mainBoard[to + 3] = (c == white) ? bb_wrook : bb_brook;
 
 		positionKey ^= zobristPieces[kingIndex][from];
 		positionKey ^= zobristPieces[(c == white) ? bb_wrook : bb_brook][from - 1];
@@ -2015,8 +1984,8 @@ void unmakeMove(Move m, Color c, int ply)
 		pop_bit(bitboardPieces[(c == white) ? bb_wrook : bb_brook], from + 1);
 		pop_bit(currOccupancy, from + 1);
 		pop_bit(allPiecesOccupancy, from + 1);
-		mainBoard[from] = epc_empty;
-		mainBoard[from + 1] = epc_empty;
+		mainBoard[from] = bb_empty;
+		mainBoard[from + 1] = bb_empty;
 
 		set_bit(bitboardPieces[kingIndex], to);
 		set_bit(currOccupancy, to);
@@ -2024,8 +1993,8 @@ void unmakeMove(Move m, Color c, int ply)
 		set_bit(bitboardPieces[(c == white) ? bb_wrook : bb_brook], to - 4);
 		set_bit(currOccupancy, to - 4);
 		set_bit(allPiecesOccupancy, to - 4);
-		mainBoard[to] = convertPieceIndexToEPC(c, kingIndex);
-		mainBoard[to - 4] = convertPieceIndexToEPC(c, (c == white) ? bb_wrook : bb_brook);
+		mainBoard[to] = kingIndex;
+		mainBoard[to - 4] = (c == white) ? bb_wrook : bb_brook;
 
 		positionKey ^= zobristPieces[kingIndex][from];
 		positionKey ^= zobristPieces[(c == white) ? bb_wrook : bb_brook][from + 1];
@@ -2041,7 +2010,8 @@ void unmakeMove(Move m, Color c, int ply)
 	blackKingSideCastlingRights = savedBKS[ply];
 	blackQueenSideCastlingRights = savedBQS[ply];
 
-	positionKey ^= zobristSideToMove;
+	positionKey = savedKey[ply];
+	keyHistory.pop_back();
 }
 
 std::array<int, 12> pieceValueMVV = { 100, 100, 300, 300, 300, 300, 500, 500, 900, 900, 10000, 10000 };
@@ -2089,21 +2059,29 @@ int scoreMove(Color c, Move m)
 
 void sortMoves(Color c, std::array<Move, MAX_MOVES>& moves, int moveCount)
 {
+	if (moveCount >= MAX_MOVES) return;
+
+	std::array<int, MAX_MOVES> scores;
+	for (int i = 0; i < moveCount; i++)
+	{
+		scores[i] = scoreMove(c, moves[i]);
+	}
+
 	for (int i = 1; i < moveCount; i++)
 	{
 		Move key = moves[i];
-		int keyScore = scoreMove(c, key);
+		int keyScore = scores[i];
 		int j = i - 1;
 
-		while (j >= 0 && scoreMove(c, moves[j]) < keyScore)
+		while (j >= 0 && scores[j] < keyScore)
 		{
 			moves[j + 1] = moves[j];
+			scores[j + 1] = scores[j];
 			j--;
 		}
-		if (j < MAX_MOVES) // silence a warning
-		{
-			moves[j + 1] = key;
-		}
+
+		moves[j + 1] = key;
+		scores[j + 1] = keyScore;
 	}
 }
 
@@ -2111,6 +2089,10 @@ void sortMoves(Color c, std::array<Move, MAX_MOVES>& moves, int moveCount)
 
 int quiescence(Color c, int alpha, int beta, int ply)
 {
+	if ((++nodes & checkInterval) == 0 && std::chrono::steady_clock::now() >= deadline)
+		stopSearch = true;
+	if (stopSearch) return 0;
+
 	if (ply >= MAX_DEPTH - 1)
 	{
 		int eval = calculateEvaluation();
@@ -2129,6 +2111,7 @@ int quiescence(Color c, int alpha, int beta, int ply)
 	std::array<Move, MAX_MOVES> moves;
 	int moveCount = 0;
 	getPseudoLegalMoves(c, moves, moveCount);
+	sortMoves(c, moves, moveCount);
 
 	for (int i = 0; i < moveCount; i++)
 	{
@@ -2144,6 +2127,8 @@ int quiescence(Color c, int alpha, int beta, int ply)
 
 			unmakeMove(moves[i], c, ply);
 
+			if (stopSearch) return 0;
+
 			if (score >= beta) return score;
 			if (score > best_value) best_value = score;
 			if (score > alpha) alpha = score;
@@ -2156,12 +2141,25 @@ int quiescence(Color c, int alpha, int beta, int ply)
 
 SearchResult negaMax(Color c, int alpha, int beta, int depthLeft, int ply)
 {
-	std::vector<Move> moveLog = (c == white) ? whiteMoveLog : blackMoveLog;
+	if ((++nodes & checkInterval) == 0 && std::chrono::steady_clock::now() >= deadline)
+		stopSearch = true;
+	if (stopSearch) return { 0, 0 };
+
+	// Same position as earlier in the game or search, score it as a draw
+	if (ply > 0)
+	{
+		for (int i = static_cast<int>(keyHistory.size()) - 2; i >= 0; i -= 2)
+		{
+			if (keyHistory[i] == positionKey) return { 0, 0 };
+		}
+	}
+
 	int originalAlpha = alpha;
 	int index = positionKey % TT_SIZE;
 	TTEntry* entry = &transpositionTable[index];
 
-	if (entry->key == positionKey && entry->depth >= depthLeft)
+	// not at the root, so a stored move cant repeat without searching
+	if (ply > 0 && entry->key == positionKey && entry->depth >= depthLeft)
 	{
 		if (entry->flag == TT_EXACT)
 		{
@@ -2205,6 +2203,11 @@ SearchResult negaMax(Color c, int alpha, int beta, int depthLeft, int ply)
 		{
 			hasLegalMoves = true;
 			SearchResult result = negaMax((c == white) ? black : white, -beta, -alpha, depthLeft - 1, ply + 1);
+			if (stopSearch)
+			{
+				unmakeMove(ttMove, c, ply);
+				return { 0, 0 };
+			}
 			int score = -result.score;
 
 			if (score > bestValue)
@@ -2220,7 +2223,7 @@ SearchResult negaMax(Color c, int alpha, int beta, int depthLeft, int ply)
 			{
 				unmakeMove(ttMove, c, ply);
 				transpositionTable[positionKey % TT_SIZE] = { positionKey, bestValue, depthLeft, bestMove, TT_BETA };
-				return { bestMove, bestValue };
+				return { bestMove, score };
 			}
 		}
 
@@ -2230,16 +2233,20 @@ SearchResult negaMax(Color c, int alpha, int beta, int depthLeft, int ply)
 	// Search rest of moves
 	for (int i = 0; i < moveCountStack[ply]; i++)
 	{
-		if (moveLog.size() > 4 && (moveStack[ply][i] == moveLog[moveLog.size() - 2] || moveStack[ply][i] == moveLog[moveLog.size() - 4])) continue; // Avoid 3 fold;
 		if (moveStack[ply][i] == ttMove) continue;
 
 		makeMove(moveStack[ply][i], c, ply);
 		//printMainboard();
 		if (!isKingInCheck(c))
 		{
-			hasLegalMoves = true; // Found legal move
+			hasLegalMoves = true; // found legal move
 
 			SearchResult result = negaMax((c == white) ? black : white, -beta, -alpha, depthLeft - 1, ply + 1);
+			if (stopSearch)
+			{
+				unmakeMove(moveStack[ply][i], c, ply);
+				return { 0, 0 };
+			}
 			int score = -result.score;
 			if (score > bestValue)
 			{
@@ -2253,12 +2260,18 @@ SearchResult negaMax(Color c, int alpha, int beta, int depthLeft, int ply)
 			if (score >= beta)
 			{
 				unmakeMove(moveStack[ply][i], c, ply);
-				//printMainboard(); 
+				transpositionTable[positionKey % TT_SIZE] = { positionKey, bestValue, depthLeft, bestMove, TT_BETA };
 				return { bestMove, score };
 			}
 		}
 		unmakeMove(moveStack[ply][i], c, ply);
 		//printMainboard();
+	}
+
+	if (!hasLegalMoves)
+	{
+		if (isKingInCheck(c)) return { 0, checkmateScore + ply }; // Checkmate
+		else return { 0, 0 }; // Stalemate
 	}
 
 	uint8_t ttFlag;
@@ -2276,12 +2289,23 @@ SearchResult negaMax(Color c, int alpha, int beta, int depthLeft, int ply)
 	}
 	transpositionTable[positionKey % TT_SIZE] = { positionKey, bestValue, depthLeft, bestMove, ttFlag };
 
-	if (!hasLegalMoves)
-	{
-		if (isKingInCheck(c)) return { 0, checkmateScore + ply }; // Checkmate
-		else return { 0, 0 }; // Stalemate
-	}
 	return { bestMove, bestValue };
+}
+
+SearchResult iterativeDeepening(Color c, int ms, int maxDepth = MAX_DEPTH - 1)
+{
+	stopSearch = false;
+	nodes = 0;
+	deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+
+	SearchResult best{ 0, 0 };
+	for (int d = 1; d <= maxDepth; d++)
+	{
+		SearchResult result = negaMax(c, minScore, maxScore, d, 0);
+		if (stopSearch) break;
+		best = result;
+	}
+	return best;
 }
 
 bool isGameOver(Color sideToMove)
@@ -2390,7 +2414,7 @@ void uciLoop()
 		// UCI initialization
 		if (token == "uci")
 		{
-			std::cout << "id name ChessEngineTP" << "\n";
+			std::cout << "id name ap_engine" << "\n";
 			std::cout << "id author ThanasisPantelakis" << "\n";
 			std::cout << "uciok" << "\n";
 		}
@@ -2405,15 +2429,16 @@ void uciLoop()
 		else if (token == "ucinewgame")
 		{
 			initializeAllBoards();
-			positionKey = computePositionKey();
 			currentSideToMove = white;
 			whiteMoveLog.clear();
 			blackMoveLog.clear();
+			keyHistory.clear();
 			whiteKingSideCastlingRights = true;
 			whiteQueenSideCastlingRights = true;
 			blackKingSideCastlingRights = true;
 			blackQueenSideCastlingRights = true;
 			plyCounter = 0;
+			positionKey = computePositionKey();
 		}
 
 		// Set position
@@ -2425,15 +2450,16 @@ void uciLoop()
 			if (posType == "startpos")
 			{
 				initializeAllBoards();
-				positionKey = computePositionKey();
 				currentSideToMove = white;
 				whiteMoveLog.clear();
 				blackMoveLog.clear();
+				keyHistory.clear();
 				whiteKingSideCastlingRights = true;
 				whiteQueenSideCastlingRights = true;
 				blackKingSideCastlingRights = true;
 				blackQueenSideCastlingRights = true;
 				plyCounter = 0;
+				positionKey = computePositionKey();
 
 				// Check for moves
 				std::string movesToken;
@@ -2481,7 +2507,35 @@ void uciLoop()
 		// Search for best move
 		else if (token == "go")
 		{
-			SearchResult result = negaMax(currentSideToMove, minScore, maxScore, depth, 0);
+			int wTime = 0, bTime = 0, wInc = 0, bInc = 0, moveTime = 0;
+
+			std::string option;
+			while (iss >> option)
+			{
+				if (option == "wtime") iss >> wTime;
+				else if (option == "btime") iss >> bTime;
+				else if (option == "winc") iss >> wInc;
+				else if (option == "binc") iss >> bInc;
+				else if (option == "movetime") iss >> moveTime;
+			}
+
+			int timeLeft = (currentSideToMove == white) ? wTime : bTime;
+			int increment = (currentSideToMove == white) ? wInc : bInc;
+
+			int ms = 5000; // fallback
+			int d = MAX_DEPTH - 1;
+			if (moveTime > 0) ms = moveTime - 50; // -50 ms safety margin
+			else if (timeLeft > 0) ms = std::min(timeLeft / estimatedMovesRemaining + 
+				increment / 2, timeLeft / 2); // cap to prevent a big inc from using all the time left
+			else
+			{
+				// No clock, think until depth specified is reached
+				ms = 1000000;
+				d = depth;
+			}
+			ms = std::max(ms, 10); // safeguard
+
+			SearchResult result = iterativeDeepening(currentSideToMove, ms, d);
 			if (result.move == 0)
 			{
 				std::cout << "bestmove (none)" << "\n";
@@ -2512,12 +2566,52 @@ void uciLoop()
 	}
 }
 
+long long perft(Color c, int depthLeft, int ply)
+{
+	if (depthLeft == 0) return 1;
+
+	std::array<Move, MAX_MOVES> moves;
+	int moveCount = 0;
+
+	getPseudoLegalMoves(c, moves, moveCount);
+	long long count = 0;
+	for (int i = 0; i < moveCount; i++)
+	{
+		makeMove(moves[i], c, ply);
+		if (!isKingInCheck(c)) count += perft((c == white) ? black : white, depthLeft - 1, ply + 1);
+		unmakeMove(moves[i], c, ply);
+	}
+	return count;
+}
+
+// Only covers generating, making and unmaking moves
+void speedAndPerfTest()
+{
+	double bestTime = DBL_MAX;
+	long long nodes = 0;
+
+	for (int run = 0; run < 5; run++)
+	{
+		std::cout << "Starting test run " << run + 1 << "...\n";
+		auto start = std::chrono::steady_clock::now();
+		nodes = perft(white, testDepth, 0);
+		auto total = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+		bestTime = std::min(bestTime, total);
+	}
+
+	std::cout << std::format("Nodes: {}\nBest Time: {:.3f}s\n{:.3f} million nodes per second\n",
+		nodes, bestTime, nodes / bestTime / 1e6); // 1m
+}
+
 int main()
 {
 	initializeZobrist();
+	initializeAttackTables();
+	initializeAllBoards();
+	positionKey = computePositionKey();
 
+	//speedAndPerfTest();
 	uciLoop();
-	//gameLoop();
 
 	return 0;
 }
