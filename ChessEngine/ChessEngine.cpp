@@ -57,6 +57,9 @@ Color currentSideToMove = white; // This is for UCI
 std::array<std::array<Move, MAX_MOVES>, MAX_DEPTH> moveStack; // Max depth 64, one array that stores moves for all depth levels
 std::array<int, MAX_DEPTH> moveCountStack; // Number of moves for each depth level
 
+constexpr std::array<int, 4> straightDirections = { -1, -oneRank, 1, oneRank };
+constexpr std::array<int, 4> diagonalDirections = { -oneRank - 1, -oneRank + 1, oneRank - 1, oneRank + 1 };
+
 std::array<std::array<Move, 2>, MAX_DEPTH> killerMoves{};
 
 // Forward declarations 
@@ -104,6 +107,10 @@ enum EnumSquare
 	a1, b1, c1, d1, e1, f1, g1, h1
 };
 
+constexpr U64 rank8 = 0xFFULL;
+constexpr U64 rank1 = 0xFFULL << 56;
+constexpr U64 fileA = 0x0101010101010101ULL;
+constexpr U64 fileH = 0x8080808080808080ULL;
 
 constexpr int getFile(int sq) noexcept
 {
@@ -230,7 +237,8 @@ consteval std::array<U64, 64> makeKingAttackTable()
 		{
 			int files = getFile(target) - getFile(square);
 			int ranks = getRank(target) - getRank(square);
-			if (files * files + ranks * ranks == 1 || files * files + ranks * ranks == 2) set_bit(table[square], target);
+			if (files * files + ranks * ranks == 1 || files * files + ranks * ranks == 2)
+				set_bit(table[square], target);
 		}
 	}
 	return table;
@@ -278,9 +286,6 @@ std::array<int, MAX_DEPTH> whichBlackPieceIndexWasThere;
 U64 whitePiecesOccupancy;
 U64 blackPiecesOccupancy;
 U64 allPiecesOccupancy;
-
-// Based on bitboard_index
-constexpr std::array<int, 12> pieceValue = { 100, -100, 300, -300, 300, -300, 500, -500, 900, -900 };
 
 int getPieceIndex(int sq) noexcept
 {
@@ -459,6 +464,147 @@ U64 computePositionKey() noexcept
 	key ^= castlingKey();
 	return key;
 }
+ 
+std::array<U64, 64> rookSquareMasks;
+std::array<U64, 64> bishopSquareMasks;
+
+std::array<U64, 64> rookMagicNumbers{};
+std::array<U64, 64> bishopMagicNumbers{};
+
+std::array <std::array<U64, 4096>, 64> rookMagicTables; // 2^12, rook has at most 12 masks for a square
+std::array <std::array<U64, 512>, 64> bishopMagicTables; // 2^9
+
+U64 getSlidingAttackTable(int sq, U64 allPieces, const std::array<int, 4>& directions) noexcept
+{
+	U64 attackBoard = 0ULL;
+
+	for (int dir : directions)
+	{
+		int target = sq;
+		int prev = sq;
+		for (int i = 1; i < 8; i++)
+		{
+			target = sq + i * dir;
+
+			if (target < 0 || target > 63) break;
+
+			int files = getFile(target) - getFile(prev);
+			if (files * files > 1) break;
+
+			set_bit(attackBoard, target);
+
+			if (get_bit(allPieces, target)) break;
+
+			prev = target;
+		}
+	}
+	return attackBoard;
+}
+
+U64 getRookAttackTable(int sq, U64 allPieces) noexcept
+{
+	U64 blockers = allPieces & rookSquareMasks[sq];
+	blockers *= rookMagicNumbers[sq];
+	blockers >>= 64 - std::popcount(rookSquareMasks[sq]);
+	return rookMagicTables[sq][blockers];
+}
+
+U64 getBishopAttackTable(int sq, U64 allPieces) noexcept
+{
+	U64 blockers = allPieces & bishopSquareMasks[sq];
+	blockers *= bishopMagicNumbers[sq];
+	blockers >>= 64 - std::popcount(bishopSquareMasks[sq]);
+	return bishopMagicTables[sq][blockers];
+}
+
+U64 findMagic(int sq, U64 mask, const std::array<int, 4>& directions)
+{
+	std::vector<U64> blockerArrangements;
+	std::vector<U64> answers;
+	U64 arrangement = 0ULL;
+
+	do
+	{
+		blockerArrangements.emplace_back(arrangement);
+		answers.emplace_back(getSlidingAttackTable(sq, arrangement, directions));
+
+		arrangement = (arrangement - mask) & mask;
+	} while (arrangement != 0);
+
+	U64 magicNumber = 0ULL;
+	std::vector<U64> tables(blockerArrangements.size());
+	bool clash = true;
+	while (clash)
+	{
+		clash = false;
+		static std::mt19937_64 rng(123456789);
+		// 8 bits set on average with 3 bits, better chances to find a number
+		U64 n1 = rng() % ULLONG_MAX;
+		U64 n2 = rng() % ULLONG_MAX;
+		U64 n3 = rng() % ULLONG_MAX;
+		magicNumber = n1 & n2 & n3;
+		std::fill(tables.begin(), tables.end(), 0ULL);
+
+		for (size_t i = 0; i < blockerArrangements.size(); i++)
+		{
+			U64 index = blockerArrangements[i] * magicNumber;
+			index >>= 64 - std::popcount(mask);
+
+			if (tables[index] == 0) tables[index] = answers[i];
+			else if (tables[index] == answers[i]) continue;
+			else
+			{
+				clash = true;
+				break;
+			}
+		}
+	}
+
+	if (directions == straightDirections) std::copy(tables.begin(), tables.end(), rookMagicTables[sq].begin());
+	else std::copy(tables.begin(), tables.end(), bishopMagicTables[sq].begin());
+
+	return magicNumber;
+}
+
+void initializeSquareMasks()
+{
+	U64 empty = 0ULL;
+	for (int sq = 0; sq < 64; sq++)
+	{
+		int rank = getRank(sq);
+		int file = getFile(sq);
+
+		rookSquareMasks[sq] = getSlidingAttackTable(sq, empty, straightDirections);
+		bishopSquareMasks[sq] = getSlidingAttackTable(sq, empty, diagonalDirections);
+
+		if (rank != 1)
+		{
+			rookSquareMasks[sq] &= ~rank1;
+			bishopSquareMasks[sq] &= ~rank1;
+		}
+		if (rank != 8)
+		{
+			rookSquareMasks[sq] &= ~rank8;
+			bishopSquareMasks[sq] &= ~rank8;
+		}
+		if (file != 1)
+		{
+			rookSquareMasks[sq] &= ~fileA;
+			bishopSquareMasks[sq] &= ~fileA;
+		}
+		if (file != 8)
+		{
+			rookSquareMasks[sq] &= ~fileH;
+			bishopSquareMasks[sq] &= ~fileH;
+		}
+	}
+
+	for (int sq = 0; sq < 64; sq++)
+	{
+		rookMagicNumbers[sq] = findMagic(sq, rookSquareMasks[sq], straightDirections);
+		bishopMagicNumbers[sq] = findMagic(sq, bishopSquareMasks[sq], diagonalDirections);
+	}
+}
 
 bool isSquareAttacked(int square, Color byColor) noexcept
 {
@@ -471,62 +617,19 @@ bool isSquareAttacked(int square, Color byColor) noexcept
 	// Knight attacks
 	if (knightAttackTable[square] & bitboardPieces[(byColor == white) ? bb_wknight : bb_bknight]) return true;
 
-	// King attacks (for checking if kings are adjacent)
+	// King attacks for checking if kings are adjacent
 	if (kingAttackTable[square] & bitboardPieces[(byColor == white) ? bb_wking : bb_bking]) return true;
 
-	// Bishop/Queen
-	for (int i = 0; i <= 3; i++)
-	{
-		for (int j = 1; j <= 7; j++)
-		{
-			int squareToCheck = 0;
-			if (i == 0) squareToCheck = square - j * (oneRank - 1);
-			else if (i == 1) squareToCheck = square - j * (oneRank + 1);
-			else if (i == 2) squareToCheck = square + j * (oneRank - 1);
-			else if (i == 3) squareToCheck = square + j * (oneRank + 1);
+	U64 rookAttackTable = getRookAttackTable(square, allPiecesOccupancy);
+	U64 bishopAttackTable = getBishopAttackTable(square, allPiecesOccupancy);
 
-			if (squareToCheck > 63 || squareToCheck < 0) break;
+	// Bishop / Queen
+	if (bishopAttackTable & (bitboardPieces[(byColor == white) ? bb_wbishop : bb_bbishop]
+		| bitboardPieces[(byColor == white) ? bb_wqueen : bb_bqueen])) return true;
 
-			int fromFile = getFile(square);
-			int toFile = getFile(squareToCheck);
-			if (abs(toFile - fromFile) != j) break;
-
-			int fromRank = getRank(square);
-			int toRank = getRank(squareToCheck);
-			if (abs(toRank - fromRank) != j) break;
-
-			if (get_bit(bitboardPieces[(byColor == white) ? bb_wbishop : bb_bbishop], squareToCheck)) return true;
-			if (get_bit(bitboardPieces[(byColor == white) ? bb_wqueen : bb_bqueen], squareToCheck)) return true;
-			if (get_bit(allPiecesOccupancy, squareToCheck) == 1) break;
-		}
-	}
-
-	// Rook/Queen
-	for (int i = 0; i <= 3; i++)
-	{
-		for (int j = 1; j <= 7; j++)
-		{
-			int squareToCheck = 0;
-			if (i == 0)
-			{
-				squareToCheck = square - j;
-				if (squareToCheck < 0 || getRank(square) != getRank(squareToCheck)) break;
-			}
-			else if (i == 1)
-			{
-				squareToCheck = square + j;
-				if (squareToCheck > 63 || getRank(square) != getRank(squareToCheck)) break;
-			}
-			else if (i == 2) squareToCheck = square - j * oneRank;
-			else if (i == 3) squareToCheck = square + j * oneRank;
-
-			if (squareToCheck > 63 || squareToCheck < 0) break;
-
-			if (get_bit(bitboardPieces[(byColor == white) ? bb_wrook : bb_brook], squareToCheck)) return true;
-			if (get_bit(bitboardPieces[(byColor == white) ? bb_wqueen : bb_bqueen], squareToCheck)) return true;
-			if (get_bit(allPiecesOccupancy, squareToCheck) == 1) break;
-		}
-	}
+	// Rook / Queen
+	if (rookAttackTable & (bitboardPieces[(byColor == white) ? bb_wrook : bb_brook]
+		| bitboardPieces[(byColor == white) ? bb_wqueen : bb_bqueen])) return true;
 
 	return false;
 }
@@ -539,51 +642,193 @@ bool isKingInCheck(Color c) noexcept
 	return isSquareAttacked(kingSquare, (c == white) ? black : white);
 }
 
-// Bonus for pawns in center
-constexpr int pawnSquareTable[64] = {
-	 0,  0,  0,  0,  0,  0,  0,  0,
-	100, 100, 100, 100, 100, 100, 100, 100,
-	10, 10, 20, 80, 80, 20, 10, 10,
-	 5,  5, 10, 60, 60, 10,  5,  5,
-	 0,  0,  20, 50, 50,  20,  0,  0,
-	 5, -5,-10,  10,  10,-10, -5,  5,
-	 5, 10, 10,-20,-20, 10, 10,  5,
-	 0,  0,  0,  0,  0,  0,  0,  0
+// PIECE SQUARE TABLE VALUES TAKEN FROM:
+// https://chessprogramming.org/PeSTO's_Evaluation_Function#source-code
+/* values from Rofchade: http://www.talkchess.com/forum3/viewtopic.php?f=2&t=68311&start=19 */
+int pestoFlip(int sq) noexcept
+{
+	return sq ^ 56;
+}
+
+constexpr int mg_pawn_table[64] = {
+	  0,   0,   0,   0,   0,   0,  0,   0,
+	 98, 134,  61,  95,  68, 126, 34, -11,
+	 -6,   7,  26,  31,  65,  56, 25, -20,
+	-14,  13,   6,  21,  23,  12, 17, -23,
+	-27,  -2,  -5,  12,  17,   6, 10, -25,
+	-26,  -4,  -4, -10,   3,   3, 33, -12,
+	-35,  -1, -20, -23, -15,  24, 38, -22,
+	  0,   0,   0,   0,   0,   0,  0,   0,
 };
 
-// Bonus for knights in center
-constexpr int knightSquareTable[64] = {
-   -50,-30,-30,-30,-30,-30,-30,-50,
-   -40,-20,  0,  5,  5,  0,-20,-40,
-   -40,  5, 10, 15, 15, 10,  5,-40,
-   -30,  5, 15, 20, 20, 15,  5,-30,
-   -30,  5, 15, 20, 20, 15,  5,-30,
-   -40,  5, 10, 15, 15, 10,  5,-40,
-   -40,-20,  0,  5,  5,  0,-20,-40,
-   -50,-30,-30,-30,-30,-30,-30,-50
+constexpr int eg_pawn_table[64] = {
+	  0,   0,   0,   0,   0,   0,   0,   0,
+	178, 173, 158, 134, 147, 132, 165, 187,
+	 94, 100,  85,  67,  56,  53,  82,  84,
+	 32,  24,  13,   5,  -2,   4,  17,  17,
+	 13,   9,  -3,  -7,  -7,  -8,   3,  -1,
+	  4,   7,  -6,   1,   0,  -5,  -1,  -8,
+	 13,   8,   8,  10,  13,   0,   2,  -7,
+	  0,   0,   0,   0,   0,   0,   0,   0,
 };
 
-// Bonus for king in corners
-constexpr int kingSquareTable[64] = {
-	-80,-70,-70,-70,-70,-70,-70,-80,
-	-60,-60,-60,-60,-60,-60,-60,-60,
-	-40,-40,-40,-40,-40,-40,-40,-40,
-	-20,-20,-20,-20,-20,-20,-20,-20,
-	-20,-20,-20,-20,-20,-20,-20,-20,
-	-20,-20,-20,-20,-20,-20,-20,-20,
-	 10, 10,-10,-20,-20,-10, 10, 10,
-	 40, 55, 0, 0, 0, 0, 55, 40
+constexpr int mg_knight_table[64] = {
+	-167, -89, -34, -49,  61, -97, -15, -107,
+	 -73, -41,  72,  36,  23,  62,   7,  -17,
+	 -47,  60,  37,  65,  84, 129,  73,   44,
+	  -9,  17,  19,  53,  37,  69,  18,   22,
+	 -13,   4,  16,  13,  28,  19,  21,   -8,
+	 -23,  -9,  12,  10,  19,  17,  25,  -16,
+	 -29, -53, -12,  -3,  -1,  18, -14,  -19,
+	-105, -21, -58, -33, -17, -28, -19,  -23,
 };
 
-int pieceEvaluation() noexcept
+constexpr int eg_knight_table[64] = {
+	-58, -38, -13, -28, -31, -27, -63, -99,
+	-25,  -8, -25,  -2,  -9, -25, -24, -52,
+	-24, -20,  10,   9,  -1,  -9, -19, -41,
+	-17,   3,  22,  22,  22,  11,   8, -18,
+	-18,  -6,  16,  25,  16,  17,   4, -18,
+	-23,  -3,  -1,  15,  10,  -3, -20, -22,
+	-42, -20, -10,  -5,  -2, -20, -23, -44,
+	-29, -51, -23, -15, -22, -18, -50, -64,
+};
+
+constexpr int mg_bishop_table[64] = {
+	-29,   4, -82, -37, -25, -42,   7,  -8,
+	-26,  16, -18, -13,  30,  59,  18, -47,
+	-16,  37,  43,  40,  35,  50,  37,  -2,
+	 -4,   5,  19,  50,  37,  37,   7,  -2,
+	 -6,  13,  13,  26,  34,  12,  10,   4,
+	  0,  15,  15,  15,  14,  27,  18,  10,
+	  4,  15,  16,   0,   7,  21,  33,   1,
+	-33,  -3, -14, -21, -13, -12, -39, -21,
+};
+
+constexpr int eg_bishop_table[64] = {
+	-14, -21, -11,  -8, -7,  -9, -17, -24,
+	 -8,  -4,   7, -12, -3, -13,  -4, -14,
+	  2,  -8,   0,  -1, -2,   6,   0,   4,
+	 -3,   9,  12,   9, 14,  10,   3,   2,
+	 -6,   3,  13,  19,  7,  10,  -3,  -9,
+	-12,  -3,   8,  10, 13,   3,  -7, -15,
+	-14, -18,  -7,  -1,  4,  -9, -15, -27,
+	-23,  -9, -23,  -5, -9, -16,  -5, -17,
+};
+
+constexpr int mg_rook_table[64] = {
+	 32,  42,  32,  51, 63,  9,  31,  43,
+	 27,  32,  58,  62, 80, 67,  26,  44,
+	 -5,  19,  26,  36, 17, 45,  61,  16,
+	-24, -11,   7,  26, 24, 35,  -8, -20,
+	-36, -26, -12,  -1,  9, -7,   6, -23,
+	-45, -25, -16, -17,  3,  0,  -5, -33,
+	-44, -16, -20,  -9, -1, 11,  -6, -71,
+	-19, -13,   1,  17, 16,  7, -37, -26,
+};
+
+constexpr int eg_rook_table[64] = {
+	13, 10, 18, 15, 12,  12,   8,   5,
+	11, 13, 13, 11, -3,   3,   8,   3,
+	 7,  7,  7,  5,  4,  -3,  -5,  -3,
+	 4,  3, 13,  1,  2,   1,  -1,   2,
+	 3,  5,  8,  4, -5,  -6,  -8, -11,
+	-4,  0, -5, -1, -7, -12,  -8, -16,
+	-6, -6,  0,  2, -9,  -9, -11,  -3,
+	-9,  2,  3, -1, -5, -13,   4, -20,
+};
+
+constexpr int mg_queen_table[64] = {
+	-28,   0,  29,  12,  59,  44,  43,  45,
+	-24, -39,  -5,   1, -16,  57,  28,  54,
+	-13, -17,   7,   8,  29,  56,  47,  57,
+	-27, -27, -16, -16,  -1,  17,  -2,   1,
+	 -9, -26,  -9, -10,  -2,  -4,   3,  -3,
+	-14,   2, -11,  -2,  -5,   2,  14,   5,
+	-35,  -8,  11,   2,   8,  15,  -3,   1,
+	 -1, -18,  -9,  10, -15, -25, -31, -50,
+};
+
+constexpr int eg_queen_table[64] = {
+	 -9,  22,  22,  27,  27,  19,  10,  20,
+	-17,  20,  32,  41,  58,  25,  30,   0,
+	-20,   6,   9,  49,  47,  35,  19,   9,
+	  3,  22,  24,  45,  57,  40,  57,  36,
+	-18,  28,  19,  47,  31,  34,  39,  23,
+	-16, -27,  15,   6,   9,  17,  10,   5,
+	-22, -23, -30, -16, -16, -23, -36, -32,
+	-33, -28, -22, -43,  -5, -32, -20, -41,
+};
+
+constexpr int mg_king_table[64] = {
+	-65,  23,  16, -15, -56, -34,   2,  13,
+	 29,  -1, -20,  -7,  -8,  -4, -38, -29,
+	 -9,  24,   2, -16, -20,   6,  22, -22,
+	-17, -20, -12, -27, -30, -25, -14, -36,
+	-49,  -1, -27, -39, -46, -44, -33, -51,
+	-14, -14, -22, -46, -44, -30, -15, -27,
+	  1,   7,  -8, -64, -43, -16,   9,   8,
+	-15,  36,  12, -54,   8, -28,  24,  14,
+};
+
+constexpr int eg_king_table[64] = {
+	-74, -35, -18, -18, -11,  15,   4, -17,
+	-12,  17,  14,  17,  17,  38,  23,  11,
+	 10,  17,  23,  15,  20,  45,  44,  13,
+	 -8,  22,  24,  27,  26,  33,  26,   3,
+	-18,  -4,  21,  24,  27,  23,   9, -11,
+	-19,  -3,  11,  21,  23,  16,   7,  -9,
+	-27, -11,   4,  13,  14,   4,  -5, -17,
+	-53, -34, -21, -11, -28, -14, -24, -43
+};
+
+const int* mg_pesto_table[6] =
+{
+	mg_pawn_table,
+	mg_knight_table,
+	mg_bishop_table,
+	mg_rook_table,
+	mg_queen_table,
+	mg_king_table
+};
+
+const int* eg_pesto_table[6] =
+{
+	eg_pawn_table,
+	eg_knight_table,
+	eg_bishop_table,
+	eg_rook_table,
+	eg_queen_table,
+	eg_king_table
+};
+
+int gamephaseInc[12] = { 0,0,1,1,1,1,2,2,4,4,0,0 };
+int mg_table[12][64];
+int eg_table[12][64];
+
+constexpr int mg_value[6] = { 82, 337, 365, 477, 1025,  0 };
+constexpr int eg_value[6] = { 94, 281, 297, 512,  936,  0 };
+
+void init_tables() noexcept
+{
+	for (int pc = bb_wpawn; pc <= bb_bking; pc++)
+	{
+		for (int sq = 0; sq < 64; sq++)
+		{
+			mg_table[pc][sq] = mg_value[pc / 2] + mg_pesto_table[pc / 2][(pc % 2) == 0 ? sq : pestoFlip(sq)];
+			eg_table[pc][sq] = eg_value[pc / 2] + eg_pesto_table[pc / 2][(pc % 2) == 0 ? sq : pestoFlip(sq)];
+		}
+	}
+}
+
+int calculateEvaluation() noexcept
 {
 	// Adds when white benefits/black loses, subtracts when white loses/black benefits
 	int evaluation{ 0 };
 
-	U64 heavyPiecesBitboard = allPiecesOccupancy & ~(bitboardPieces[bb_wpawn] | bitboardPieces[bb_bpawn]
-		| bitboardPieces[bb_wking] | bitboardPieces[bb_bking]);
-
-	int heavyPieces = std::popcount(heavyPiecesBitboard);
+	int mg[2]{};
+	int eg[2]{};
+	int gamePhase = 0;
 
 	U64 pieces = allPiecesOccupancy;
 	while (pieces)
@@ -593,50 +838,25 @@ int pieceEvaluation() noexcept
 
 		// From positioning & piece value
 
+		int pc = mainBoard[square];
+		mg[pc % 2] += mg_table[pc][square];
+		eg[pc % 2] += eg_table[pc][square];
+		gamePhase += gamephaseInc[pc];
+
 		// White pawn
-		if (get_bit(bitboardPieces[bb_wpawn], square) == 1)
-		{
-			evaluation += pieceValue[bb_wpawn];
-			evaluation += pawnSquareTable[square];
+		if ((get_bit(bitboardPieces[bb_wpawn], square) == 1)
+			&& (get_bit(bitboardPieces[bb_wpawn], square - oneRank) == 1)) evaluation -= 25; // Doubled
 
-			if (get_bit(bitboardPieces[bb_wpawn], square - oneRank) == 1) evaluation -= 25; // Doubled
-		}
 		// Black pawn
-		else if (get_bit(bitboardPieces[bb_bpawn], square) == 1)
-		{
-			evaluation += pieceValue[bb_bpawn];
-			evaluation -= pawnSquareTable[h1 - square]; // Flip board
+		else if ((get_bit(bitboardPieces[bb_bpawn], square) == 1)
+			&& (get_bit(bitboardPieces[bb_bpawn], square - oneRank) == 1)) evaluation += 25; // Doubled	
 
-			if (get_bit(bitboardPieces[bb_bpawn], square - oneRank) == 1) evaluation += 25; // Doubled
-		}
-		// White knight
-		else if (get_bit(bitboardPieces[bb_wknight], square) == 1)
-		{
-			evaluation += pieceValue[bb_wknight];
-			evaluation += knightSquareTable[square];
-		}
-		// Black knight
-		else if (get_bit(bitboardPieces[bb_bknight], square) == 1)
-		{
-			evaluation += pieceValue[bb_bknight];
-			evaluation -= knightSquareTable[h1 - square];
-		}
 		// White bishop/queen
 		else if (get_bit(bitboardPieces[bb_wbishop], square) == 1 || get_bit(bitboardPieces[bb_wqueen], square) == 1)
 		{
-			if (get_bit(bitboardPieces[bb_wbishop], square) == 1)
-			{
-				evaluation += pieceValue[bb_wbishop];
-			}
-			if (get_bit(bitboardPieces[bb_wqueen], square) == 1)
-			{
-				evaluation += pieceValue[bb_wqueen];
-			}
-
 			std::array<int, 4> bishopOffsets = { 7, 9, -7 , -9 };
 			for (int offset : bishopOffsets)
 			{
-
 				int squareToMove = square + offset;
 
 				if (squareToMove < 0 || squareToMove > 63) continue;
@@ -651,21 +871,12 @@ int pieceEvaluation() noexcept
 				if (abs(toRank - fromRank) != 1) continue;
 
 				if (get_bit(blackPiecesOccupancy, squareToMove) == 1) evaluation += 5; // Can capture
-				else if (get_bit(whitePiecesOccupancy, squareToMove) == 0) evaluation += 20; // Empty
+				else if (get_bit(whitePiecesOccupancy, squareToMove) == 0) evaluation += 2; // Empty
 			}
 		}
 		// Black bishop/queen
 		else if (get_bit(bitboardPieces[bb_bbishop], square) == 1 || get_bit(bitboardPieces[bb_bqueen], square) == 1)
 		{
-			if (get_bit(bitboardPieces[bb_bbishop], square) == 1)
-			{
-				evaluation += pieceValue[bb_bbishop];
-			}
-			if (get_bit(bitboardPieces[bb_bqueen], square) == 1)
-			{
-				evaluation += pieceValue[bb_bqueen];
-			}
-
 			std::array<int, 4> bishopOffsets = { 7, 9, -7 , -9 };
 			for (int offset : bishopOffsets)
 			{
@@ -683,18 +894,12 @@ int pieceEvaluation() noexcept
 				if (abs(toRank - fromRank) != 1) continue;
 
 				if (get_bit(whitePiecesOccupancy, squareToMove) == 1) evaluation -= 5; // Can capture
-				else if (get_bit(blackPiecesOccupancy, squareToMove) == 0) evaluation -= 20; // Empty
+				else if (get_bit(blackPiecesOccupancy, squareToMove) == 0) evaluation -= 2; // Empty
 			}
 		}
 		// White rook/queen
 		else if (get_bit(bitboardPieces[bb_wrook], square) == 1 || get_bit(bitboardPieces[bb_wqueen], square) == 1)
 		{
-			if (get_bit(bitboardPieces[bb_wrook], square) == 1)
-			{
-				evaluation += pieceValue[bb_wrook];
-			}
-			if (get_bit(bitboardPieces[bb_wqueen], square) == 1) evaluation += pieceValue[bb_wqueen];
-
 			if (square == a1)
 			{
 				if (get_bit(whitePiecesOccupancy, b1) == 1) evaluation -= 5;
@@ -706,6 +911,7 @@ int pieceEvaluation() noexcept
 				if (get_bit(whitePiecesOccupancy, h2) == 1) evaluation -= 5;
 			}
 
+			// mobility bonus
 			for (int i = 0; i <= 3; i++)
 			{
 				int squareToCheck = 0;
@@ -725,18 +931,12 @@ int pieceEvaluation() noexcept
 				if (squareToCheck > 63 || squareToCheck < 0) continue;
 
 				if (get_bit(blackPiecesOccupancy, squareToCheck) == 1) evaluation += 5; // Can capture
-				else if (get_bit(whitePiecesOccupancy, squareToCheck) == 0) evaluation += 20; // Empty
+				else if (get_bit(whitePiecesOccupancy, squareToCheck) == 0) evaluation += 2; // Empty
 			}
 		}
 		// Black rook/queen
 		else if (get_bit(bitboardPieces[bb_brook], square) == 1 || get_bit(bitboardPieces[bb_bqueen], square) == 1)
 		{
-			if (get_bit(bitboardPieces[bb_brook], square) == 1)
-			{
-				evaluation += pieceValue[bb_brook];
-			}
-			if (get_bit(bitboardPieces[bb_bqueen], square) == 1) evaluation += pieceValue[bb_bqueen];
-
 			if (square == a8)
 			{
 				if (get_bit(blackPiecesOccupancy, b8) == 1) evaluation += 5;
@@ -768,34 +968,32 @@ int pieceEvaluation() noexcept
 				if (squareToCheck > 63 || squareToCheck < 0) continue;
 
 				if (get_bit(whitePiecesOccupancy, squareToCheck) == 1) evaluation -= 5; // can capture
-				else if (get_bit(blackPiecesOccupancy, squareToCheck) == 0) evaluation -= 20; // empty
+				else if (get_bit(blackPiecesOccupancy, squareToCheck) == 0) evaluation -= 2; // empty
 			}
 		}
 
 		// White king
 		else if (get_bit(bitboardPieces[bb_wking], square) == 1)
 		{
-			if (heavyPieces > 4) evaluation += kingSquareTable[square];
 			if (getRank(square) == 1)
 			{
-				if (get_bit(bitboardPieces[bb_wpawn], square - oneRank) == 1) evaluation += 25;
+				if (get_bit(bitboardPieces[bb_wpawn], square - oneRank) == 1) evaluation += 10;
 				if (getFile(square) != 1)
-					if (get_bit(bitboardPieces[bb_wpawn], square - oneRank - 1) == 1) evaluation += 10;
+					if (get_bit(bitboardPieces[bb_wpawn], square - oneRank - 1) == 1) evaluation += 5;
 				if (getFile(square) != 8)
-					if (get_bit(bitboardPieces[bb_wpawn], square - oneRank + 1) == 1) evaluation += 10;
+					if (get_bit(bitboardPieces[bb_wpawn], square - oneRank + 1) == 1) evaluation += 5;
 			}
 		}
 		// Black king
 		else if (get_bit(bitboardPieces[bb_bking], square) == 1)
 		{
-			if (heavyPieces > 4) evaluation -= kingSquareTable[63 - square]; // Flip
 			if (getRank(square) == 8)
 			{
-				if (get_bit(bitboardPieces[bb_bpawn], square + oneRank) == 1) evaluation -= 25;
+				if (get_bit(bitboardPieces[bb_bpawn], square + oneRank) == 1) evaluation -= 10;
 				if (getFile(square) != 1)
-					if (get_bit(bitboardPieces[bb_bpawn], square + oneRank - 1) == 1) evaluation -= 10;
+					if (get_bit(bitboardPieces[bb_bpawn], square + oneRank - 1) == 1) evaluation -= 5;
 				if (getFile(square) != 8)
-					if (get_bit(bitboardPieces[bb_bpawn], square + oneRank + 1) == 1) evaluation -= 10;
+					if (get_bit(bitboardPieces[bb_bpawn], square + oneRank + 1) == 1) evaluation -= 5;
 			}
 		}
 	}
@@ -803,33 +1001,30 @@ int pieceEvaluation() noexcept
 	// Discourage early queen moves
 	if (get_bit(bitboardPieces[bb_wqueen], d1) == 0)
 	{
-		if (get_bit(bitboardPieces[bb_wknight], b1) == 1) evaluation -= 25;
-		if (get_bit(bitboardPieces[bb_wknight], g1) == 1) evaluation -= 25;
+		if (get_bit(bitboardPieces[bb_wknight], b1) == 1) evaluation -= 5;
+		if (get_bit(bitboardPieces[bb_wknight], g1) == 1) evaluation -= 5;
 
-		if (get_bit(bitboardPieces[bb_wbishop], c1) == 1) evaluation -= 25;
-		if (get_bit(bitboardPieces[bb_wbishop], f1) == 1) evaluation -= 25;
+		if (get_bit(bitboardPieces[bb_wbishop], c1) == 1) evaluation -= 5;
+		if (get_bit(bitboardPieces[bb_wbishop], f1) == 1) evaluation -= 5;
 	}
 	if (get_bit(bitboardPieces[bb_bqueen], d8) == 0)
 	{
-		if (get_bit(bitboardPieces[bb_bknight], b8) == 1) evaluation += 25;
-		if (get_bit(bitboardPieces[bb_bknight], g8) == 1) evaluation += 25;
+		if (get_bit(bitboardPieces[bb_bknight], b8) == 1) evaluation += 5;
+		if (get_bit(bitboardPieces[bb_bknight], g8) == 1) evaluation += 5;
 
-		if (get_bit(bitboardPieces[bb_bbishop], c8) == 1) evaluation += 25;
-		if (get_bit(bitboardPieces[bb_bbishop], f8) == 1) evaluation += 25;
+		if (get_bit(bitboardPieces[bb_bbishop], c8) == 1) evaluation += 5;
+		if (get_bit(bitboardPieces[bb_bbishop], f8) == 1) evaluation += 5;
 	}
 
-	return evaluation;
+	/* tapered eval */
+	int mgScore = mg[white] - mg[black];
+	int egScore = eg[white] - eg[black];
+	int mgPhase = gamePhase;
+	if (mgPhase > 24) mgPhase = 24; /* in case of early promotion */
+	int egPhase = 24 - mgPhase;
+
+	return evaluation + (mgScore * mgPhase + egScore * egPhase) / 24;
 }
-
-int calculateEvaluation() noexcept
-{
-	int evaluation{ 0 };
-
-	evaluation += pieceEvaluation();
-
-	return evaluation;
-}
-
 
 void printBitboard(U64 bitboard)
 {
@@ -1264,195 +1459,39 @@ void getPseudoLegalMoves(Color c, std::array<Move, MAX_MOVES>& moveStack, int& m
 			}
 		}
 
-		// Bishop
+		// Bishop / Queen
 
-		currBitboard = (c == white) ? bitboardPieces[bb_wbishop] : bitboardPieces[bb_bbishop];
+		currBitboard = ((c == white) ? bitboardPieces[bb_wbishop] : bitboardPieces[bb_bbishop])
+			| ((c == white) ? bitboardPieces[bb_wqueen] : bitboardPieces[bb_bqueen]);
 
 		if (get_bit(currBitboard, square) == 1)
 		{
-			int squareToMove{ 0 };
+			U64 targets = getBishopAttackTable(square, allPiecesOccupancy) & ~currOccupancy;
 
-			// Quiet moves & Captures
-			for (int i = 0; i <= 3; i++)
+			while (targets)
 			{
-				for (int j = 1; j <= 7; j++)
-				{
-					if (i == 0) { squareToMove = square - j * (oneRank - 1); } // Top left
-					else if (i == 1) { squareToMove = square - j * (oneRank + 1); } // Top right
-					else if (i == 2) { squareToMove = square + j * (oneRank - 1); } // Bottom left
-					else if (i == 3) { squareToMove = square + j * (oneRank + 1); } // Bottom right
-
-					if (squareToMove > 63 || squareToMove < 0) break;
-
-					// Prevent file wrap around
-					int fromFile = square % 8;
-					int toFile = squareToMove % 8;
-					if (abs(toFile - fromFile) != j) break;
-
-					// Prevent other bugs
-					int fromRank = getRank(square);
-					int toRank = getRank(squareToMove);
-					if (abs(toRank - fromRank) != j) break;
-
-					if (get_bit(allPiecesOccupancy, squareToMove) == 0)
-					{
-						// Quiet move
-						if (moveCount < MAX_MOVES)
-						{
-							moveStack[moveCount] = encodeMove(square, squareToMove, quiet_move);
-							moveCount++;
-						}
-					}
-					else if (get_bit(oppOccupancy, squareToMove) == 1)
-					{
-						// Capture
-						if (moveCount < MAX_MOVES)
-						{
-							moveStack[moveCount] = encodeMove(square, squareToMove, capture);
-							moveCount++;
-						}
-						break;
-					}
-					else if (get_bit(currOccupancy, squareToMove) == 1)
-					{
-						// Same color piece blocks the way, break.
-						break;
-					}
-				}
+				int to = std::countr_zero(targets);
+				targets &= targets - 1;
+				int flag = get_bit(oppOccupancy, to) ? capture : quiet_move;
+				if (moveCount < MAX_MOVES) moveStack[moveCount++] = encodeMove(square, to, flag);
 			}
 		}
 
-		// Rook
+		// Rook / Queen
 
-		currBitboard = (c == white) ? bitboardPieces[bb_wrook] : bitboardPieces[bb_brook];
-
-		if (get_bit(currBitboard, square) == 1)
-		{
-			int squareToMove{ 0 };
-
-			// Quiet moves & Captures
-			for (int i = 0; i <= 3; i++)
-			{
-				for (int j = 1; j <= 7; j++)
-				{
-					if (i == 0)
-					{
-						// Left
-						squareToMove = square - j;
-						if (getRank(square) != getRank(squareToMove)) { break; }
-					}
-					else if (i == 1)
-					{
-						// Right
-						squareToMove = square + j;
-						if (getRank(square) != getRank(squareToMove)) { break; }
-					}
-					else if (i == 2) { squareToMove = square - j * (oneRank); } // Up
-					else if (i == 3) { squareToMove = square + j * (oneRank); } // Down
-
-					if (squareToMove > 63 || squareToMove < 0 || moveCount >= 256) break;
-
-					if (get_bit(allPiecesOccupancy, squareToMove) == 0)
-					{
-						// Quiet move
-						if (moveCount < MAX_MOVES)
-						{
-							moveStack[moveCount] = encodeMove(square, squareToMove, quiet_move);
-							moveCount++;
-						}
-					}
-					else if (get_bit(oppOccupancy, squareToMove) == 1)
-					{
-						// Capture
-						if (moveCount < MAX_MOVES)
-						{
-							moveStack[moveCount] = encodeMove(square, squareToMove, capture);
-							moveCount++;
-						}
-						break;
-					}
-					else if (get_bit(currOccupancy, squareToMove) == 1)
-					{
-						// Same color piece blocks the way, break.
-						break;
-					}
-				}
-			}
-		}
-
-		// Queen
-
-		currBitboard = (c == white) ? bitboardPieces[bb_wqueen] : bitboardPieces[bb_bqueen];
+		currBitboard = ((c == white) ? bitboardPieces[bb_wrook] : bitboardPieces[bb_brook])
+			| ((c == white) ? bitboardPieces[bb_wqueen] : bitboardPieces[bb_bqueen]);
 
 		if (get_bit(currBitboard, square) == 1)
 		{
-			int squareToMove{ 0 };
+			U64 targets = getRookAttackTable(square, allPiecesOccupancy) & ~currOccupancy;
 
-			// Quiet moves & Captures
-			for (int i = 0; i <= 7; i++)
+			while (targets)
 			{
-				for (int j = 1; j <= 7; j++)
-				{
-					if (i == 0)
-					{
-						// Left
-						squareToMove = square - j;
-						if (getRank(square) != getRank(squareToMove)) { break; }
-					}
-					else if (i == 1)
-					{
-						// Right
-						squareToMove = square + j;
-						if (getRank(square) != getRank(squareToMove)) { break; }
-					}
-					else if (i == 2) { squareToMove = square - j * (oneRank); } // Up
-					else if (i == 3) { squareToMove = square + j * (oneRank); } // Down
-					else if (i == 4) { squareToMove = square - j * (oneRank - 1); } // Top left
-					else if (i == 5) { squareToMove = square - j * (oneRank + 1); } // Top right
-					else if (i == 6) { squareToMove = square + j * (oneRank - 1); } // Bottom left
-					else if (i == 7) { squareToMove = square + j * (oneRank + 1); } // Bottom right
-
-					if (squareToMove > 63 || squareToMove < 0 || moveCount >= 256) break;
-
-					if (i >= 4)
-					{
-						// Prevent file wrap around
-						int fromFile = square % 8;
-						int toFile = squareToMove % 8;
-						if (abs(toFile - fromFile) != j) break;
-
-						// Prevent other bugs
-						int fromRank = getRank(square);
-						int toRank = getRank(squareToMove);
-						if (abs(toRank - fromRank) != j) break;
-					}
-
-
-					if (get_bit(allPiecesOccupancy, squareToMove) == 0)
-					{
-						// Quiet move
-						if (moveCount < MAX_MOVES)
-						{
-							moveStack[moveCount] = encodeMove(square, squareToMove, quiet_move);
-							moveCount++;
-						}
-					}
-					else if (get_bit(oppOccupancy, squareToMove) == 1)
-					{
-						// Capture
-						if (moveCount < MAX_MOVES)
-						{
-							moveStack[moveCount] = encodeMove(square, squareToMove, capture);
-							moveCount++;
-						}
-						break;
-					}
-					else if (get_bit(currOccupancy, squareToMove) == 1)
-					{
-						// Same piece blocks the way, break.
-						break;
-					}
-				}
+				int to = std::countr_zero(targets);
+				targets &= targets - 1;
+				int flag = get_bit(oppOccupancy, to) ? capture : quiet_move;
+				if (moveCount < MAX_MOVES) moveStack[moveCount++] = encodeMove(square, to, flag);
 			}
 		}
 
@@ -1460,35 +1499,16 @@ void getPseudoLegalMoves(Color c, std::array<Move, MAX_MOVES>& moveStack, int& m
 
 		currBitboard = (c == white) ? bitboardPieces[bb_wking] : bitboardPieces[bb_bking];
 
-		if (get_bit(currBitboard, square) == 1 && moveCount < 256)
+		if (get_bit(currBitboard, square) == 1)
 		{
-			int kingOffsets[8] = { -9, -8, -7, -1, 1, 8 - 1, 8, 9 };
-			for (int offset : kingOffsets)
+			U64 targets = kingAttackTable[square] & ~currOccupancy;
+
+			while (targets)
 			{
-				if (square + offset < 0 || square + offset > 63) continue;
-
-				if (abs(getFile(square) - getFile(square + offset)) > 1 || abs(getRank(square) - getRank(square + offset)) > 1) continue;
-
-				if (isSquareAttacked(square + offset, (c == white) ? black : white)) continue;
-
-				if (get_bit(allPiecesOccupancy, square + offset) == 0)
-				{
-					/// Quiet move
-					if (moveCount < MAX_MOVES)
-					{
-						moveStack[moveCount] = encodeMove(square, square + offset, quiet_move);
-						moveCount++;
-					}
-				}
-				else if (get_bit(oppOccupancy, square + offset) == 1)
-				{
-					// Capture
-					if (moveCount < MAX_MOVES)
-					{
-						moveStack[moveCount] = encodeMove(square, square + offset, capture);
-						moveCount++;
-					}
-				}
+				int to = std::countr_zero(targets);
+				targets &= targets - 1;
+				int flag = get_bit(oppOccupancy, to) ? capture : quiet_move;
+				if (moveCount < MAX_MOVES) moveStack[moveCount++] = encodeMove(square, to, flag);
 			}
 
 			int kingSquare = (c == white) ? e1 : e8;
@@ -1503,8 +1523,7 @@ void getPseudoLegalMoves(Color c, std::array<Move, MAX_MOVES>& moveStack, int& m
 					Color opponent = (c == white) ? black : white;
 					if (!isSquareAttacked(square, opponent) && !isSquareAttacked(square + 1, opponent) && !isSquareAttacked(square + 2, opponent))
 					{
-						moveStack[moveCount] = encodeMove(square, square + 2, king_side_castle);
-						moveCount++;
+						moveStack[moveCount++] = encodeMove(square, square + 2, king_side_castle);
 					}
 				}
 			}
@@ -1519,18 +1538,14 @@ void getPseudoLegalMoves(Color c, std::array<Move, MAX_MOVES>& moveStack, int& m
 					Color opponent = (c == white) ? black : white;
 					if (!isSquareAttacked(square, opponent) && !isSquareAttacked(square - 1, opponent) && !isSquareAttacked(square - 2, opponent))
 					{
-						moveStack[moveCount] = encodeMove(square, square - 2, queen_side_castle);
-						moveCount++;
+						moveStack[moveCount++] = encodeMove(square, square - 2, queen_side_castle);
 					}
 				}
 			}
 		}
 	}
 
-	if (moveCount > MAX_MOVES)
-	{
-		moveCount = MAX_MOVES;  // Clamp it
-	}
+	moveCount = std::min(moveCount, MAX_MOVES);
 }
 
 std::array<bool, MAX_DEPTH> savedWKS, savedWQS, savedBKS, savedBQS;
@@ -2759,9 +2774,11 @@ void speedAndPerfTest()
 int main()
 {
 	initializeZobrist();
+	initializeSquareMasks();
 	loadOpeningBook();
 	initializeAllBoards();
 	positionKey = computePositionKey();
+	init_tables();
 
 	//speedAndPerfTest();
 	uciLoop();
