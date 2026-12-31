@@ -464,7 +464,7 @@ U64 computePositionKey() noexcept
 	key ^= castlingKey();
 	return key;
 }
- 
+
 std::array<U64, 64> rookSquareMasks;
 std::array<U64, 64> bishopSquareMasks;
 
@@ -821,6 +821,24 @@ void init_tables() noexcept
 	}
 }
 
+// Evaluation values, in hundredths of a pawn
+constexpr int doubledPawnPenalty = 25;
+
+constexpr int averageKnightMobility = 5;
+constexpr int averageBishopMobility = 5;
+constexpr int averageRookMobility = 5;
+constexpr int averageQueenMobility = 9;
+
+constexpr int knightMobilityBonus = 4;
+constexpr int bishopMobilityBonus = 4;
+constexpr int rookMobilityBonus = 2;
+constexpr int queenMobilityBonus = 1;
+
+constexpr int pawnShieldFrontBonus = 10;
+constexpr int pawnShieldSideBonus = 5;
+
+constexpr int maxGamePhase = 24; // all pieces on the board
+
 int calculateEvaluation() noexcept
 {
 	// Adds when white benefits/black loses, subtracts when white loses/black benefits
@@ -830,13 +848,28 @@ int calculateEvaluation() noexcept
 	int eg[2]{};
 	int gamePhase = 0;
 
+	U64 whitePawnAttacks = 0ULL;
+	U64 whitePawns = bitboardPieces[bb_wpawn];
+	while (whitePawns)
+	{
+		int square = std::countr_zero(whitePawns);
+		whitePawns &= whitePawns - 1;
+		whitePawnAttacks |= whitePawnAttackTable[square];
+	}
+	U64 blackPawnAttacks = 0ULL;
+	U64 blackPawns = bitboardPieces[bb_bpawn];
+	while (blackPawns)
+	{
+		int square = std::countr_zero(blackPawns);
+		blackPawns &= blackPawns - 1;
+		blackPawnAttacks |= blackPawnAttackTable[square];
+	}
+
 	U64 pieces = allPiecesOccupancy;
 	while (pieces)
 	{
 		int square = std::countr_zero(pieces);
 		pieces &= pieces - 1;
-
-		// From positioning & piece value
 
 		int pc = mainBoard[square];
 		mg[pc % 2] += mg_table[pc][square];
@@ -845,143 +878,80 @@ int calculateEvaluation() noexcept
 
 		// White pawn
 		if ((get_bit(bitboardPieces[bb_wpawn], square) == 1)
-			&& (get_bit(bitboardPieces[bb_wpawn], square - oneRank) == 1)) evaluation -= 25; // Doubled
+			&& (get_bit(bitboardPieces[bb_wpawn], square - oneRank) == 1)) evaluation -= doubledPawnPenalty;
 
 		// Black pawn
 		else if ((get_bit(bitboardPieces[bb_bpawn], square) == 1)
-			&& (get_bit(bitboardPieces[bb_bpawn], square - oneRank) == 1)) evaluation += 25; // Doubled	
+			&& (get_bit(bitboardPieces[bb_bpawn], square - oneRank) == 1)) evaluation += doubledPawnPenalty;
 
-		// White bishop/queen
-		else if (get_bit(bitboardPieces[bb_wbishop], square) == 1 || get_bit(bitboardPieces[bb_wqueen], square) == 1)
+		// White knight
+		else if (get_bit(bitboardPieces[bb_wknight], square) == 1)
 		{
-			std::array<int, 4> bishopOffsets = { 7, 9, -7 , -9 };
-			for (int offset : bishopOffsets)
-			{
-				int squareToMove = square + offset;
-
-				if (squareToMove < 0 || squareToMove > 63) continue;
-
-				// Wrap around check
-				int fromFile = getFile(square);
-				int toFile = getFile(squareToMove);
-				if (abs(toFile - fromFile) != 1) continue;
-
-				int fromRank = getRank(square);
-				int toRank = getRank(squareToMove);
-				if (abs(toRank - fromRank) != 1) continue;
-
-				if (get_bit(blackPiecesOccupancy, squareToMove) == 1) evaluation += 5; // Can capture
-				else if (get_bit(whitePiecesOccupancy, squareToMove) == 0) evaluation += 2; // Empty
-			}
+			U64 targets = knightAttackTable[square] & ~whitePiecesOccupancy & ~blackPawnAttacks;
+			int mobility = std::popcount(targets);
+			evaluation += (mobility - averageKnightMobility) * knightMobilityBonus;
 		}
-		// Black bishop/queen
-		else if (get_bit(bitboardPieces[bb_bbishop], square) == 1 || get_bit(bitboardPieces[bb_bqueen], square) == 1)
+		// Black knight
+		else if (get_bit(bitboardPieces[bb_bknight], square) == 1)
 		{
-			std::array<int, 4> bishopOffsets = { 7, 9, -7 , -9 };
-			for (int offset : bishopOffsets)
-			{
-				int squareToMove = square + offset;
-
-				if (squareToMove < 0 || squareToMove > 63) continue;
-
-				// Wrap around check
-				int fromFile = getFile(square);
-				int toFile = getFile(squareToMove);
-				if (abs(toFile - fromFile) != 1) continue;
-
-				int fromRank = getRank(square);
-				int toRank = getRank(squareToMove);
-				if (abs(toRank - fromRank) != 1) continue;
-
-				if (get_bit(whitePiecesOccupancy, squareToMove) == 1) evaluation -= 5; // Can capture
-				else if (get_bit(blackPiecesOccupancy, squareToMove) == 0) evaluation -= 2; // Empty
-			}
+			U64 targets = knightAttackTable[square] & ~blackPiecesOccupancy & ~whitePawnAttacks;
+			int mobility = std::popcount(targets);
+			evaluation -= (mobility - averageKnightMobility) * knightMobilityBonus;
 		}
-		// White rook/queen
-		else if (get_bit(bitboardPieces[bb_wrook], square) == 1 || get_bit(bitboardPieces[bb_wqueen], square) == 1)
+		// White bishop
+		else if (get_bit(bitboardPieces[bb_wbishop], square) == 1)
 		{
-			if (square == a1)
-			{
-				if (get_bit(whitePiecesOccupancy, b1) == 1) evaluation -= 5;
-				if (get_bit(whitePiecesOccupancy, a2) == 1) evaluation -= 5;
-			}
-			else if (square == h1)
-			{
-				if (get_bit(whitePiecesOccupancy, g1) == 1) evaluation -= 5;
-				if (get_bit(whitePiecesOccupancy, h2) == 1) evaluation -= 5;
-			}
-
-			// mobility bonus
-			for (int i = 0; i <= 3; i++)
-			{
-				int squareToCheck = 0;
-				if (i == 0)
-				{
-					squareToCheck = square - 1;
-					if (squareToCheck < 0 || getRank(square) != getRank(squareToCheck)) continue;
-				}
-				else if (i == 1)
-				{
-					squareToCheck = square + 1;
-					if (squareToCheck > 63 || getRank(square) != getRank(squareToCheck)) continue;
-				}
-				else if (i == 2) squareToCheck = square - oneRank;
-				else if (i == 3) squareToCheck = square + oneRank;
-
-				if (squareToCheck > 63 || squareToCheck < 0) continue;
-
-				if (get_bit(blackPiecesOccupancy, squareToCheck) == 1) evaluation += 5; // Can capture
-				else if (get_bit(whitePiecesOccupancy, squareToCheck) == 0) evaluation += 2; // Empty
-			}
+			U64 targets = getBishopAttackTable(square, allPiecesOccupancy) & ~whitePiecesOccupancy & ~blackPawnAttacks;
+			int mobility = std::popcount(targets);
+			evaluation += (mobility - averageBishopMobility) * bishopMobilityBonus;
 		}
-		// Black rook/queen
-		else if (get_bit(bitboardPieces[bb_brook], square) == 1 || get_bit(bitboardPieces[bb_bqueen], square) == 1)
+		// Black bishop
+		else if (get_bit(bitboardPieces[bb_bbishop], square) == 1)
 		{
-			if (square == a8)
-			{
-				if (get_bit(blackPiecesOccupancy, b8) == 1) evaluation += 5;
-				if (get_bit(blackPiecesOccupancy, a7) == 1) evaluation += 5;
-			}
-			else if (square == h8)
-			{
-				if (get_bit(blackPiecesOccupancy, g8) == 1) evaluation += 5;
-				if (get_bit(blackPiecesOccupancy, h7) == 1) evaluation += 5;
-			}
-
-			// mobility bonus
-			for (int i = 0; i <= 3; i++)
-			{
-				int squareToCheck = 0;
-				if (i == 0)
-				{
-					squareToCheck = square - 1;
-					if (squareToCheck < 0 || getRank(square) != getRank(squareToCheck)) continue;
-				}
-				else if (i == 1)
-				{
-					squareToCheck = square + 1;
-					if (squareToCheck > 63 || getRank(square) != getRank(squareToCheck)) continue;
-				}
-				else if (i == 2) squareToCheck = square - oneRank;
-				else if (i == 3) squareToCheck = square + oneRank;
-
-				if (squareToCheck > 63 || squareToCheck < 0) continue;
-
-				if (get_bit(whitePiecesOccupancy, squareToCheck) == 1) evaluation -= 5; // can capture
-				else if (get_bit(blackPiecesOccupancy, squareToCheck) == 0) evaluation -= 2; // empty
-			}
+			U64 targets = getBishopAttackTable(square, allPiecesOccupancy) & ~blackPiecesOccupancy & ~whitePawnAttacks;
+			int mobility = std::popcount(targets);
+			evaluation -= (mobility - averageBishopMobility) * bishopMobilityBonus;
 		}
-
+		// White rook
+		else if (get_bit(bitboardPieces[bb_wrook], square) == 1)
+		{
+			U64 targets = getRookAttackTable(square, allPiecesOccupancy) & ~whitePiecesOccupancy & ~blackPawnAttacks;
+			int mobility = std::popcount(targets);
+			evaluation += (mobility - averageRookMobility) * rookMobilityBonus;
+		}
+		// Black rook
+		else if (get_bit(bitboardPieces[bb_brook], square) == 1)
+		{
+			U64 targets = getRookAttackTable(square, allPiecesOccupancy) & ~blackPiecesOccupancy & ~whitePawnAttacks;
+			int mobility = std::popcount(targets);
+			evaluation -= (mobility - averageRookMobility) * rookMobilityBonus;
+		}
+		// White queen 
+		else if (get_bit(bitboardPieces[bb_wqueen], square) == 1)
+		{
+			U64 targets = (getBishopAttackTable(square, allPiecesOccupancy) 
+				| getRookAttackTable(square, allPiecesOccupancy)) & ~whitePiecesOccupancy & ~blackPawnAttacks;
+			int mobility = std::popcount(targets);
+			evaluation += (mobility - averageQueenMobility) * queenMobilityBonus;
+		}
+		// Black queen 
+		else if (get_bit(bitboardPieces[bb_bqueen], square) == 1)
+		{
+			U64 targets = (getBishopAttackTable(square, allPiecesOccupancy)
+				| getRookAttackTable(square, allPiecesOccupancy)) & ~blackPiecesOccupancy & ~whitePawnAttacks;
+			int mobility = std::popcount(targets);
+			evaluation -= (mobility - averageQueenMobility) * queenMobilityBonus;
+		}
 		// White king
 		else if (get_bit(bitboardPieces[bb_wking], square) == 1)
 		{
 			if (getRank(square) == 1)
 			{
-				if (get_bit(bitboardPieces[bb_wpawn], square - oneRank) == 1) evaluation += 10;
+				if (get_bit(bitboardPieces[bb_wpawn], square - oneRank) == 1) evaluation += pawnShieldFrontBonus;
 				if (getFile(square) != 1)
-					if (get_bit(bitboardPieces[bb_wpawn], square - oneRank - 1) == 1) evaluation += 5;
+					if (get_bit(bitboardPieces[bb_wpawn], square - oneRank - 1) == 1) evaluation += pawnShieldSideBonus;
 				if (getFile(square) != 8)
-					if (get_bit(bitboardPieces[bb_wpawn], square - oneRank + 1) == 1) evaluation += 5;
+					if (get_bit(bitboardPieces[bb_wpawn], square - oneRank + 1) == 1) evaluation += pawnShieldSideBonus;
 			}
 		}
 		// Black king
@@ -989,41 +959,23 @@ int calculateEvaluation() noexcept
 		{
 			if (getRank(square) == 8)
 			{
-				if (get_bit(bitboardPieces[bb_bpawn], square + oneRank) == 1) evaluation -= 10;
+				if (get_bit(bitboardPieces[bb_bpawn], square + oneRank) == 1) evaluation -= pawnShieldFrontBonus;
 				if (getFile(square) != 1)
-					if (get_bit(bitboardPieces[bb_bpawn], square + oneRank - 1) == 1) evaluation -= 5;
+					if (get_bit(bitboardPieces[bb_bpawn], square + oneRank - 1) == 1) evaluation -= pawnShieldSideBonus;
 				if (getFile(square) != 8)
-					if (get_bit(bitboardPieces[bb_bpawn], square + oneRank + 1) == 1) evaluation -= 5;
+					if (get_bit(bitboardPieces[bb_bpawn], square + oneRank + 1) == 1) evaluation -= pawnShieldSideBonus;
 			}
 		}
-	}
-
-	// Discourage early queen moves
-	if (get_bit(bitboardPieces[bb_wqueen], d1) == 0)
-	{
-		if (get_bit(bitboardPieces[bb_wknight], b1) == 1) evaluation -= 5;
-		if (get_bit(bitboardPieces[bb_wknight], g1) == 1) evaluation -= 5;
-
-		if (get_bit(bitboardPieces[bb_wbishop], c1) == 1) evaluation -= 5;
-		if (get_bit(bitboardPieces[bb_wbishop], f1) == 1) evaluation -= 5;
-	}
-	if (get_bit(bitboardPieces[bb_bqueen], d8) == 0)
-	{
-		if (get_bit(bitboardPieces[bb_bknight], b8) == 1) evaluation += 5;
-		if (get_bit(bitboardPieces[bb_bknight], g8) == 1) evaluation += 5;
-
-		if (get_bit(bitboardPieces[bb_bbishop], c8) == 1) evaluation += 5;
-		if (get_bit(bitboardPieces[bb_bbishop], f8) == 1) evaluation += 5;
 	}
 
 	/* tapered eval */
 	int mgScore = mg[white] - mg[black];
 	int egScore = eg[white] - eg[black];
 	int mgPhase = gamePhase;
-	if (mgPhase > 24) mgPhase = 24; /* in case of early promotion */
-	int egPhase = 24 - mgPhase;
+	if (mgPhase > maxGamePhase) mgPhase = maxGamePhase; /* in case of early promotion */
+	int egPhase = maxGamePhase - mgPhase;
 
-	return evaluation + (mgScore * mgPhase + egScore * egPhase) / 24;
+	return evaluation + (mgScore * mgPhase + egScore * egPhase) / maxGamePhase;
 }
 
 void printBitboard(U64 bitboard)
@@ -2032,7 +1984,7 @@ void unmakeMove(Move m, Color c, int ply) noexcept
 	keyHistory.pop_back();
 }
 
-constexpr std::array<int, 12> pieceValueMVV = { 100, 100, 300, 300, 300, 300, 500, 500, 900, 900, 10000, 10000 };
+constexpr std::array<int, 12> pieceValueMVV = { 100, 100, 300, 300, 300, 300, 500, 500, 900, 900, 1000, 1000 };
 
 int scoreMove(Color c, Move m, int ply) noexcept
 {
@@ -2070,6 +2022,10 @@ int scoreMove(Color c, Move m, int ply) noexcept
 	else if (flag == queen_side_castle)
 	{
 		return 1500;
+	}
+	else if (flag == en_passant_capture)
+	{
+		return 900;
 	}
 
 	if (m == killerMoves[ply][0] || m == killerMoves[ply][1])
@@ -2452,13 +2408,21 @@ SearchResult iterativeDeepening(Color c, int ms, int maxDepth = MAX_DEPTH - 1)
 	killerMoves.fill({});
 	stopSearch = false;
 	nodes = 0;
-	deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+	auto start = std::chrono::steady_clock::now();
+	deadline = start + std::chrono::milliseconds(ms);
 
 	SearchResult best{ 0, 0 };
 	for (int d = 1; d <= maxDepth; d++)
 	{
 		SearchResult result = negaMax(c, minScore, maxScore, d, 0);
 		if (stopSearch) break;
+
+		// INFO
+		double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+		long long nps = static_cast<long long>(nodes / std::max(seconds, 0.01));
+		std::cout << std::format("info depth {} score cp {} nodes {} nps {} time {}",
+			d, result.score, nodes, nps, static_cast<int>(seconds * 1000)) << std::endl;
+
 		best = result;
 	}
 	return best;
